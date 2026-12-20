@@ -1,0 +1,13 @@
+target/
+samples/
+Assets/
+*.zip
+Account*.ini
+accounts/
+akos-backup/
+verify-report.txt
+update-report.txt
+*.csv
+*.CSV
+_legacy/
+dist/

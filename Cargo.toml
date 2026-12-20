@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/akos-core", "crates/akos-cli", "launcher"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

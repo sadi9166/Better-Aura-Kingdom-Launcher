@@ -1,0 +1,70 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    name: Windows x64 Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit and integration tests
+        run: |
+          cargo test --release --lib -p akos-core
+          cargo test --release --bin akos-launcher
+          cargo test --release -p akos-core --test staging_and_rollback
+
+      - name: Build and package release binaries
+        run: powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Online
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: better-aura-kingdom-launcher-win64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Generate build provenance attestation
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/akos-launcher.exe
+            dist/akos.exe
+
+      - name: Publish assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $assets = @(
+            "dist/akos-launcher.exe",
+            "dist/akos.exe",
+            "dist/SHA256SUMS.txt"
+          )
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @assets --clobber
+          } else {
+            gh release create $env:TAG @assets --draft --title "Better Aura Kingdom Launcher $env:TAG" --generate-notes
+          }

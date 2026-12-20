@@ -9,6 +9,7 @@ pub mod io;
 pub mod net;
 pub mod package;
 pub mod proc;
+pub mod self_update;
 pub mod update;
 pub mod verify;
 

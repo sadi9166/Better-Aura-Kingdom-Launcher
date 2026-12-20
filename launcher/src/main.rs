@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod ini;
-use akos_core::{accounts, default_state_dir, net, update, validate_game_dir, verify, Event};
+use akos_core::{accounts, default_state_dir, net, self_update, update, validate_game_dir, verify, Event};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -586,8 +586,74 @@ fn ensure_webview2_or_exit() {
 #[cfg(not(windows))]
 fn ensure_webview2_or_exit() {}
 
+#[tauri::command]
+fn get_update_prefs() -> self_update::UpdatePrefs {
+    self_update::load_prefs(&default_state_dir())
+}
+
+#[tauri::command]
+fn set_update_prefs(
+    mode: String,
+    skipped_version: Option<String>,
+) -> Result<self_update::UpdatePrefs, String> {
+    let parsed_mode = self_update::UpdateMode::parse(&mode)
+        .ok_or_else(|| format!("Invalid update mode: {mode}"))?;
+    let prefs = self_update::UpdatePrefs {
+        mode: parsed_mode,
+        skipped_version: skipped_version.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }),
+    };
+    self_update::save_prefs(&default_state_dir(), &prefs).map_err(|e| e.to_string())?;
+    Ok(prefs)
+}
+
+#[tauri::command]
+async fn check_launcher_update() -> Result<self_update::UpdateCheckResult, String> {
+    std::thread::spawn(|| {
+        self_update::check_latest(env!("CARGO_PKG_VERSION"), &default_state_dir())
+            .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "Update check thread panicked".to_string())?
+}
+
+#[tauri::command]
+async fn download_launcher_update(release: self_update::ReleaseInfo) -> Result<String, String> {
+    std::thread::spawn(move || {
+        self_update::download_and_verify(&release, &default_state_dir())
+            .map(|staged| staged.version)
+            .map_err(|e| e.to_string())
+    })
+    .join()
+    .map_err(|_| "Update download thread panicked".to_string())?
+}
+
+#[tauri::command]
+fn apply_launcher_update(version: String) -> Result<(), String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Cannot locate running executable: {e}"))?;
+    let updated_exe =
+        self_update::apply_staged_update(&version, &default_state_dir(), &current_exe)
+            .map_err(|e| e.to_string())?;
+    Command::new(&updated_exe)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Updated binary is ready, but failed to relaunch: {e}"))?;
+    std::process::exit(0);
+}
+
 fn main() {
     ensure_webview2_or_exit();
+    if let Ok(exe) = std::env::current_exe() {
+        self_update::cleanup_old_binaries(&exe);
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             start_game,
@@ -596,6 +662,11 @@ fn main() {
             get_app_info,
             get_theme,
             set_theme,
+            get_update_prefs,
+            set_update_prefs,
+            check_launcher_update,
+            download_launcher_update,
+            apply_launcher_update,
             minimize_window,
             close_window,
             open_news,

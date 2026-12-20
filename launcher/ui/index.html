@@ -289,8 +289,19 @@ body[data-theme^="official"] .btnDanger{
 }
 #statusRow{display:flex;align-items:center;justify-content:space-between;gap:12px}
 #status{
+  flex:1;min-width:0;
   font-size:12px;color:var(--text);
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.updPill{
+  flex:none;height:22px;padding:0 10px;border-radius:999px;cursor:pointer;
+  border:1px solid var(--gold-line);background:var(--gold-bg);color:var(--gold);
+  font:600 11px "Segoe UI",Arial,sans-serif;white-space:nowrap;
+  transition:filter .15s,background .15s;
+}
+.updPill:hover{filter:brightness(1.12)}
+.updPill.ready{
+  background:var(--gold-btn-bg);border-color:var(--gold-btn-border);color:var(--gold-btn-text);
 }
 #bars{display:flex;flex-direction:column;gap:5px}
 .bar{
@@ -368,8 +379,16 @@ body[data-theme^="official"] #newsCard{
   border:0;border-radius:0;background:#fff;z-index:2;
 }
 body[data-theme^="official"] #status{
-  position:absolute;left:94px;top:543px;width:475px;
+  position:absolute;left:94px;top:543px;width:390px;
   color:#000;font:12px Arial,sans-serif;z-index:3;
+}
+body[data-theme^="official"] .updPill{
+  position:absolute;left:440px;top:540px;height:19px;padding:0 8px;
+  font:600 11px Arial,sans-serif;border-radius:4px;z-index:4;
+  background:#656f7e;border:1px solid #475569;color:#fff;
+}
+body[data-theme^="official"] .updPill.ready{
+  background:#c89c4a;border-color:#9a6b16;color:#111827;
 }
 body[data-theme^="official"] #update{
   position:absolute;left:577px;top:540px;width:110px;height:20px;
@@ -672,7 +691,7 @@ body[data-theme^="official"] .aboutCard strong{color:#334155}
     <div id="brand">
       <div id="emblem">&#10022;</div>
       <span id="title">Better Aura Kingdom Launcher</span>
-      <span id="verBadge">v1.0.0</span>
+      <span id="verBadge">v1.1.0</span>
     </div>
     <div class="spacer" data-tauri-drag-region></div>
     <button class="hdrBtn" id="fb" type="button" title="Official Facebook">Facebook</button>
@@ -717,6 +736,7 @@ body[data-theme^="official"] .aboutCard strong{color:#334155}
   <div id="footer">
     <div id="statusRow">
       <div id="status">Starting…</div>
+      <button class="updPill hidden" id="updPill" type="button"></button>
     </div>
     <div id="bars">
       <div class="bar" id="b1"><div></div></div>
@@ -1198,9 +1218,89 @@ function drawAboutTab(body){
 
   const upd=document.createElement('div'); upd.className='aboutCard';
   const ut=document.createElement('strong'); ut.textContent='Launcher Updates (GitHub)';
-  const up=document.createElement('p'); up.textContent='Current version: v'+appInfo.version+'. Automatic update checks via GitHub Releases are planned once the repository is published.';
-  const ub=document.createElement('button'); ub.type='button'; ub.className='btn'; ub.textContent='Check GitHub Releases (Coming Soon)'; ub.disabled=true;
-  upd.appendChild(ut); upd.appendChild(up); upd.appendChild(ub);
+  const modeRow=document.createElement('div'); modeRow.className='row'; modeRow.style.padding='0'; modeRow.style.height='28px';
+  const modeLbl=document.createElement('label'); modeLbl.textContent='Update mode';
+  const modeSel=document.createElement('select');
+  for(const [val,txt] of [
+    ['notify','Notify on launch'],
+    ['auto-download','Auto-download & prompt to restart'],
+    ['manual','Manual only'],
+  ]){
+    const o=document.createElement('option'); o.value=val; o.textContent=txt; modeSel.appendChild(o);
+  }
+  modeSel.value=updatePrefs.mode||'notify';
+  modeSel.onchange=async()=>{
+    try{
+      updatePrefs=await invoke('set_update_prefs',{mode:modeSel.value,skippedVersion:updatePrefs.skipped_version||null});
+      syncUpdPill();
+    }catch(e){updState.statusText='Failed to save update mode: '+e;updState.isErr=true;drawOptions();}
+  };
+  modeRow.appendChild(modeLbl); modeRow.appendChild(modeSel);
+
+  const up=document.createElement('p');
+  up.textContent='Current version: v'+appInfo.version+'. '+updState.statusText;
+  if(updState.isErr) up.style.color='var(--err)';
+  else if(updState.stagedVersion||updState.check?.update_available) up.style.color='var(--gold)';
+
+  const updBtns=document.createElement('div'); updBtns.className='linkRow';
+  const chkBtn=document.createElement('button'); chkBtn.type='button'; chkBtn.className='btn';
+  chkBtn.textContent=updState.checking?'Checking…':'Check for Updates';
+  chkBtn.disabled=updState.checking||updState.downloading;
+  chkBtn.onclick=()=>runUpdateCheck(true);
+  updBtns.appendChild(chkBtn);
+
+  const latest=updState.check?.latest;
+  const avail=updState.check?.update_available&&latest;
+  const staged=updState.stagedVersion&&latest&&updState.stagedVersion===latest.version;
+  if(staged){
+    const restartBtn=document.createElement('button'); restartBtn.type='button'; restartBtn.className='btn btnGold';
+    restartBtn.textContent='Restart to Update to v'+latest.version;
+    restartBtn.onclick=async()=>{
+      try{await invoke('apply_launcher_update',{version:latest.version});}
+      catch(e){updState.statusText=String(e);updState.isErr=true;drawOptions();}
+    };
+    updBtns.appendChild(restartBtn);
+  } else if(avail){
+    const dlBtn=document.createElement('button'); dlBtn.type='button'; dlBtn.className='btn btnGold';
+    dlBtn.textContent=updState.downloading?'Downloading & verifying…':'Update Now (v'+latest.version+')';
+    dlBtn.disabled=updState.downloading||!latest.launcher_url||!latest.checksums_url;
+    dlBtn.onclick=()=>runUpdateDownload(latest);
+    updBtns.appendChild(dlBtn);
+    if(!updState.check?.skipped){
+      const skipBtn=document.createElement('button'); skipBtn.type='button'; skipBtn.className='btn';
+      skipBtn.textContent='Skip v'+latest.version;
+      skipBtn.disabled=updState.downloading;
+      skipBtn.onclick=async()=>{
+        try{
+          updatePrefs=await invoke('set_update_prefs',{mode:updatePrefs.mode||'notify',skippedVersion:latest.version});
+          if(updState.check) updState.check.skipped=true;
+          updState.statusText='Skipped v'+latest.version+'. You can still update here anytime.';
+          updState.isErr=false;
+          syncUpdPill(); drawOptions();
+        }catch(e){updState.statusText=String(e);updState.isErr=true;drawOptions();}
+      };
+      updBtns.appendChild(skipBtn);
+    }
+  }
+  if(latest?.html_url&&(avail||staged)){
+    const notesBtn=document.createElement('button'); notesBtn.type='button'; notesBtn.className='btn';
+    notesBtn.textContent='View Release Notes';
+    notesBtn.onclick=()=>invoke('open_external_url',{url:latest.html_url});
+    updBtns.appendChild(notesBtn);
+  }
+  if(updatePrefs.skipped_version){
+    const clrBtn=document.createElement('button'); clrBtn.type='button'; clrBtn.className='btn';
+    clrBtn.textContent='Clear skipped (v'+updatePrefs.skipped_version+')';
+    clrBtn.onclick=async()=>{
+      try{
+        updatePrefs=await invoke('set_update_prefs',{mode:updatePrefs.mode||'notify',skippedVersion:null});
+        if(updState.check) updState.check.skipped=false;
+        syncUpdPill(); drawOptions();
+      }catch(e){updState.statusText=String(e);updState.isErr=true;drawOptions();}
+    };
+    updBtns.appendChild(clrBtn);
+  }
+  upd.appendChild(ut); upd.appendChild(modeRow); upd.appendChild(up); upd.appendChild(updBtns);
   wrap.appendChild(upd);
 
   const cr=document.createElement('div'); cr.className='aboutCard';
@@ -1345,12 +1445,89 @@ window.addEventListener('message',e=>{
   else if(typeof e.data?.url==='string') invoke('open_external_url',{url:e.data.url});
   else if(Number.isInteger(e.data?.nid)) invoke('open_news',{nid:e.data.nid});
 });
+let updatePrefs={mode:'notify',skipped_version:null};
+let updState={checking:false,downloading:false,check:null,stagedVersion:null,statusText:'Not checked yet.',isErr:false};
+function syncUpdPill(){
+  const pill=$('updPill');
+  const latest=updState.check?.latest;
+  if(updState.stagedVersion&&latest&&updState.stagedVersion===latest.version){
+    pill.textContent='Restart to update (v'+latest.version+')';
+    pill.className='updPill ready';
+    return;
+  }
+  if(updState.check?.update_available&&!updState.check?.skipped&&latest){
+    pill.textContent='Update available: v'+latest.version;
+    pill.className='updPill';
+    return;
+  }
+  pill.className='updPill hidden';
+}
+async function runUpdateDownload(release){
+  if(updState.downloading||!release)return;
+  updState.downloading=true; updState.isErr=false;
+  updState.statusText='Downloading & verifying v'+release.version+'…';
+  if(!$('opt').classList.contains('hidden')&&tab==='About') drawOptions();
+  try{
+    const ver=await invoke('download_launcher_update',{release});
+    updState.stagedVersion=ver;
+    updState.statusText='Update v'+ver+' verified (SHA-256) and ready to install. Click Restart to Update.';
+    updState.isErr=false;
+  }catch(e){
+    updState.statusText=String(e); updState.isErr=true;
+  }
+  updState.downloading=false;
+  syncUpdPill();
+  if(!$('opt').classList.contains('hidden')&&tab==='About') drawOptions();
+}
+async function runUpdateCheck(manual){
+  if(updState.checking||updState.downloading)return;
+  updState.checking=true; updState.isErr=false;
+  if(manual) updState.statusText='Checking GitHub Releases…';
+  if(!$('opt').classList.contains('hidden')&&tab==='About') drawOptions();
+  try{
+    const res=await invoke('check_launcher_update');
+    updState.check=res;
+    updState.stagedVersion=res.staged_version||null;
+    if(res.update_available&&res.latest){
+      if(res.staged_version===res.latest.version){
+        updState.statusText='Update v'+res.latest.version+' is downloaded and ready to install.';
+      } else if(res.skipped&&!manual){
+        updState.statusText='Update v'+res.latest.version+' is available (skipped).';
+      } else {
+        updState.statusText='New stable release available: v'+res.latest.version+'.';
+      }
+      if(!manual&&!res.skipped&&updatePrefs.mode==='auto-download'&&res.staged_version!==res.latest.version&&res.latest.launcher_url&&res.latest.checksums_url){
+        updState.checking=false;
+        syncUpdPill();
+        if(!$('opt').classList.contains('hidden')&&tab==='About') drawOptions();
+        runUpdateDownload(res.latest);
+        return;
+      }
+    } else {
+      updState.statusText='You are on the latest stable release.';
+    }
+    updState.isErr=false;
+  }catch(e){
+    if(manual){updState.statusText=String(e);updState.isErr=true;}
+    else{updState.statusText='Could not check for updates in background.';}
+  }
+  updState.checking=false;
+  syncUpdPill();
+  if(!$('opt').classList.contains('hidden')&&tab==='About') drawOptions();
+}
+$('updPill').onclick=async()=>{
+  if(busy)return;
+  if(!dirInfo){dirInfo=await invoke('get_game_dir');}
+  draft={}; tab='About'; setOptMsg('',false); drawOptions(); showModal('opt');
+};
 (async()=>{
   try{
     const saved=await invoke('get_theme');
     if(saved&&VALID_THEMES.includes(saved)) await applyTheme(saved,false);
   }catch(_){}
   try{appInfo=await invoke('get_app_info');$('verBadge').textContent='v'+appInfo.version;}catch(_){}
+  try{updatePrefs=await invoke('get_update_prefs');}catch(_){}
+  if(updatePrefs.mode!=='manual') runUpdateCheck(false);
   dirInfo=await invoke('get_game_dir');
   if(!dirInfo){
     setSetupLock(true);

@@ -2,6 +2,22 @@
 
 A fast, online-verified replacement launcher and CLI tool for **Aura Kingdom Global (AKOS)**, built with Rust and Tauri.
 
+## Screenshots
+
+![Celestial Aether (OLED)](docs/screenshots/celestial-oled.jpg)
+
+<details>
+<summary><strong>More screenshots &amp; all 10 built-in themes</strong></summary>
+
+| Official Classic (2014 Sorcerer — Set A) | In-Launcher News Reader (2015 Astraea — Set B) |
+| --- | --- |
+| ![Official Classic Sorcerer](docs/screenshots/official-sorcerer.jpg) | ![In-Launcher News Reader](docs/screenshots/official-news-reader.jpg) |
+
+### All 10 Built-in Themes
+![All 10 Built-in Themes](docs/screenshots/themes.png)
+
+</details>
+
 ## Quick Start
 1. Download `akos-launcher.exe` and `akos.exe` from the [Releases](https://github.com/sadi9166/Better-Aura-Kingdom-Launcher/releases) page.
 2. Keep both `.exe` files in the **same folder** (required for Desktop direct-launch shortcuts).

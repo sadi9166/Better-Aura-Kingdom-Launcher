@@ -137,7 +137,7 @@ pub fn render_official(
     // Status text (Arial matching Launcher.exe and v1)
     let arial_115 = FontId::new(11.5, FontFamily::Name("arial".into()));
     let arial_11 = FontId::new(11.0, FontFamily::Name("arial".into()));
-    let status_w = if state.upd_pill.is_some() { 340.0 } else { 475.0 };
+    let status_w = if state.show_update_btn { 475.0 } else { 565.0 };
     let status_rect = Rect::from_min_size(pos2(94.0, 541.0), vec2(status_w, 18.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(status_rect), |ui| {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -151,55 +151,6 @@ pub fn render_official(
             );
         });
     });
-
-    if let Some((pill_text, is_ready)) = state.upd_pill {
-        let galley = ui.painter().layout_no_wrap(
-            pill_text.clone(),
-            arial_11.clone(),
-            Color32::WHITE,
-        );
-        let pw = (galley.size().x + 14.0).clamp(80.0, 175.0);
-        let px = if state.show_update_btn {
-            572.0 - pw
-        } else {
-            671.0 - pw
-        };
-        let pr = Rect::from_min_size(pos2(px, 540.0), vec2(pw, 19.0));
-        let (fill, border, tc) = if *is_ready {
-            (
-                Color32::from_rgb(0xc8, 0x9c, 0x4a),
-                Color32::from_rgb(0x9a, 0x6b, 0x16),
-                Color32::from_rgb(0x11, 0x18, 0x27),
-            )
-        } else {
-            (
-                Color32::from_rgb(0x65, 0x6f, 0x7e),
-                Color32::from_rgb(0x47, 0x55, 0x69),
-                Color32::WHITE,
-            )
-        };
-        let resp = ui.interact(pr, egui::Id::new("off_upd_pill"), Sense::click());
-        ui.painter().rect_filled(pr, CornerRadius::same(4), fill);
-        ui.painter().rect_stroke(
-            pr,
-            CornerRadius::same(4),
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            pr.center(),
-            eframe::egui::Align2::CENTER_CENTER,
-            pill_text,
-            arial_11.clone(),
-            tc,
-        );
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if resp.clicked() {
-            actions.open_about_update = true;
-        }
-    }
 
     // Conditional Game Update button (matches official purple button at 577, 540).
     if state.show_update_btn {
@@ -351,15 +302,60 @@ pub fn render_official(
                         .font(arial_11.clone())
                         .color(Color32::from_rgb(0x8a, 0x5a, 0x00)),
                 );
-            } else if !state.current_locate.is_empty() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !state.current_locate.is_empty() {
                     ui.label(
                         egui::RichText::new(state.current_locate)
                             .font(FontId::new(10.5, FontFamily::Name("arial".into())))
                             .color(Color32::from_rgb(0x47, 0x55, 0x69)),
                     );
-                });
-            }
+                }
+                if let Some((pill_text, is_ready)) = state.upd_pill {
+                    if !state.current_locate.is_empty() {
+                        ui.add_space(6.0);
+                    }
+                    let (fill, border, tc) = match (state.sprite_set, *is_ready) {
+                        (SpriteSet::SetA, true) => (
+                            Color32::from_rgb(0x8f, 0x6b, 0x29),
+                            Color32::from_rgb(0x6b, 0x4f, 0x1b),
+                            Color32::WHITE,
+                        ),
+                        (SpriteSet::SetA, false) => (
+                            Color32::from_rgb(0xe8, 0xd8, 0xb5),
+                            Color32::from_rgb(0xb5, 0x9a, 0x62),
+                            Color32::from_rgb(0x5c, 0x45, 0x16),
+                        ),
+                        (_, true) => (
+                            Color32::from_rgb(0x4f, 0x59, 0x78),
+                            Color32::from_rgb(0x3f, 0x48, 0x64),
+                            Color32::WHITE,
+                        ),
+                        (_, false) => (
+                            Color32::from_rgb(0xd8, 0xdf, 0xee),
+                            Color32::from_rgb(0x8c, 0x95, 0xae),
+                            Color32::from_rgb(0x2c, 0x36, 0x50),
+                        ),
+                    };
+                    let upd_btn = egui::Button::new(
+                        egui::RichText::new(pill_text)
+                            .font(arial_11.clone())
+                            .color(tc),
+                    )
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(vec2(0.0, 19.0));
+                    let resp = ui.add(upd_btn);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        actions.open_about_update = true;
+                    }
+                }
+            });
         });
     });
 

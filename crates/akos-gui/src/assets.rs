@@ -14,6 +14,7 @@ const BG_TYR: &[u8] = include_bytes!("../assets/ui/skins/eidolon-tyr.png");
 const BG_CHIBI: &[u8] = include_bytes!("../assets/ui/bg.png");
 const BG_WHIPMASTER: &[u8] = include_bytes!("../assets/ui/skins/whipmaster.png");
 const CLOSE_PNG: &[u8] = include_bytes!("../assets/ui/close.png");
+const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icon.ico");
 
 // Pre-cropped 392x148 (2x HiDPI) rounded portrait thumbnails so Options -> Themes never decodes full skins.
 const THUMB_SORCERER: &[u8] = include_bytes!("../assets/ui/thumbs/sorcerer.png");
@@ -352,4 +353,30 @@ pub fn configure_windows_fonts(ctx: &egui::Context) {
     }
 
     ctx.set_fonts(fonts);
+}
+
+/// Decodes the embedded `icon.ico` for the runtime window/taskbar icon so `eframe`
+/// does not override it with its built-in default `e` icon.
+pub fn window_icon() -> Option<eframe::egui::IconData> {
+    let img = image::load_from_memory_with_format(APP_ICON_ICO, image::ImageFormat::Ico)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_icon_decodes_rgba() {
+        let icon = window_icon().expect("icon.ico should decode");
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+    }
 }

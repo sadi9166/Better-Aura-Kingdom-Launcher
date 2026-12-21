@@ -1414,15 +1414,19 @@ fn main() {
 
     let active = plan.active;
     let fallback_attempted = plan.fallback_attempted;
+    let mut viewport = ViewportBuilder::default()
+        .with_title("Better Aura Kingdom Launcher")
+        .with_inner_size([CANVAS_W, CANVAS_H])
+        .with_resizable(false)
+        .with_maximize_button(false)
+        .with_decorations(false)
+        .with_transparent(true);
+    if let Some(icon) = assets::window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
         renderer: active.to_eframe(),
-        viewport: ViewportBuilder::default()
-            .with_title("Better Aura Kingdom Launcher")
-            .with_inner_size([CANVAS_W, CANVAS_H])
-            .with_resizable(false)
-            .with_maximize_button(false)
-            .with_decorations(false)
-            .with_transparent(true),
+        viewport,
         ..Default::default()
     };
 

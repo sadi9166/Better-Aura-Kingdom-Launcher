@@ -62,9 +62,23 @@ jobs:
             "dist/akos.exe",
             "dist/SHA256SUMS.txt"
           )
+          $sums = (Get-Content "dist/SHA256SUMS.txt" -Raw).Trim()
+          $fence = '```'
+          $body = @(
+            '### Checksums (`SHA256SUMS.txt`)'
+            "${fence}text"
+            $sums
+            $fence
+            ''
+            'Verify in PowerShell:'
+            "${fence}powershell"
+            'certutil -hashfile akos-launcher.exe SHA256'
+            'certutil -hashfile akos.exe SHA256'
+            $fence
+          ) -join "`n"
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG @assets --clobber
           } else {
-            gh release create $env:TAG @assets --draft --title "$env:TAG" --generate-notes
+            gh release create $env:TAG @assets --draft --title "$env:TAG" --notes $body --generate-notes
           }

@@ -1,6 +1,6 @@
 target/
 samples/
-Assets/
+/Assets/
 *.zip
 Account*.ini
 accounts/

@@ -1,0 +1,20 @@
+[package]
+name = "akos-gui"
+version = "2.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "akos-launcher"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+akos-core = { path = "../akos-core" }
+eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }

@@ -1,6 +1,6 @@
 # Better Aura Kingdom Launcher
 
-A fast, online-verified replacement launcher and CLI tool for **Aura Kingdom Global (AKOS)**, built with Rust and Tauri.
+A fast, online-verified native replacement launcher and CLI tool for **Aura Kingdom Global (AKOS)**, built with pure Rust and `egui`/`eframe` (**zero WebView2 dependency**).
 
 ## Screenshots
 
@@ -25,9 +25,7 @@ A fast, online-verified replacement launcher and CLI tool for **Aura Kingdom Glo
 
 ## Supported Platform
 - **Windows 10 / 11 x64**
-  - The GUI launcher (`akos-launcher.exe`) requires the **Microsoft Edge WebView2 Runtime (Evergreen)** (pre-installed on Windows 11 and most Windows 10 machines). WebView2 dropped Windows 7/8.1 support after v109.
-  - On startup, `akos-launcher.exe` checks for WebView2 Runtime and displays a native Windows dialog with the Evergreen download link (`https://developer.microsoft.com/microsoft-edge/webview2/`) if it is missing.
-  - The CLI tool (`akos.exe`) has **no WebView2 dependency** and runs standalone.
+  - Both the GUI launcher (`akos-launcher.exe`) and CLI tool (`akos.exe`) are **fully standalone native binaries** with **no WebView2 or external runtime dependency**.
 
 ## Features
 - **Online-verified patching & Full Scan** — checks both `pkg/*.pkg` archives and loose client files against the live patch server, with atomic staging, backup/rollback, `delfilelist.txt` execution, and stray `.pkg` cleanup.
@@ -36,7 +34,9 @@ A fast, online-verified replacement launcher and CLI tool for **Aura Kingdom Glo
 - **Account Profile Switcher** — stores raw-byte snapshots in `%LOCALAPPDATA%\AkosLauncher\accounts\` outside the game folder, with multi-boxing launch guards.
 - **Options & presets** — exact official Video presets (`Low`, `Med`, `High`, `Max`, `Default`), Audio defaults, Language switching (`US`/`FR`/`DE`/`ES`), and safe Big5 `client.ini` editing.
 - **Themes** — **7 historical Official Launcher skins (2014–2021)** with authentic Sprite Set A & B buttons/bars, plus **Celestial Aether** (**Midnight**, **OLED**, **Light**), synced across the news panel.
-- **In-launcher News Reader** — fetches articles directly via `plus.get_news_detail` (`appid: 2007`) and links straight to the exact post on X-Legend's site.
+- **In-launcher News Reader** — native reader fetching articles directly via `plus.get_news_detail` (`appid: 2007`) and linking straight to the exact post on X-Legend's site.
+- **Built-in GitHub Releases Self-Updater** — checks for new stable releases (`Notify on launch`, `Auto-download & prompt to restart`, or `Manual only`), verifies SHA-256 against `SHA256SUMS.txt`, and atomically swaps both binaries.
+- **Dual-Renderer (`glow` + `wgpu`) & Ultra-Low Footprint** — single native process (~16–30 MB idle), defaulting to OpenGL (`glow`) with automatic DirectX 12 / Vulkan / WARP (`wgpu`) fallback and Win32 window-region transparency masking. Configurable for the **launcher UI only** (does not affect in-game graphics) in **Options → Game** or via `--renderer glow|wgpu`.
 
 ## CLI Usage (`akos.exe`)
 ```powershell
@@ -75,13 +75,13 @@ certutil -hashfile akos.exe SHA256
 - **Ko-fi (Optional Support):** https://ko-fi.com/sadi9166
 
 ## Privacy & Automated Builds
-- **Privacy:** This program contacts only X-Legend's official patch and news servers (plus external links explicitly clicked by the user, such as Discord, GitHub, Ko-fi, or news posts). It **never** collects telemetry, phones home, or transmits `Account.ini` or user credentials.
+- **Privacy:** This program contacts only X-Legend's official patch and news servers and GitHub Releases (`api.github.com`) for optional launcher update checks (plus external links explicitly clicked by the user, such as Discord, GitHub, Ko-fi, or news posts). It **never** collects telemetry, phones home, or transmits `Account.ini` or user credentials.
 - **Automated Builds:** Release binaries are built directly from this repository via GitHub Actions (`.github/workflows/release.yml`) with `SHA256SUMS.txt` checksums.
 
 ## License
 Source code is licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
 
-Official Aura Kingdom artwork, sprites, and news feeds in `launcher/ui/` remain the property of **X-Legend Entertainment** and are excluded from the GPL-3.0 license.
+Official Aura Kingdom artwork, sprites, and news feeds in `crates/akos-gui/assets/ui/` remain the property of **X-Legend Entertainment** and are excluded from the GPL-3.0 license.
 
 ## Disclaimer
 Fan-made, non-commercial project. **Aura Kingdom** and all official game artwork, sprites, and news feeds belong to **X-Legend Entertainment**.

@@ -5,11 +5,14 @@ pub mod accounts;
 pub mod compact;
 pub mod idx;
 pub mod inflate;
+pub mod ini;
 pub mod io;
 pub mod net;
+pub mod news;
 pub mod package;
 pub mod proc;
 pub mod self_update;
+pub mod theme;
 pub mod update;
 pub mod verify;
 

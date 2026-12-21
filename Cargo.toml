@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/akos-core", "crates/akos-cli", "launcher"]
+members = ["crates/akos-core", "crates/akos-cli", "crates/akos-gui"]
 
 [profile.release]
 lto = "thin"

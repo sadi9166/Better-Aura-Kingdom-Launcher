@@ -66,5 +66,5 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:TAG @assets --clobber
           } else {
-            gh release create $env:TAG @assets --draft --title "Better Aura Kingdom Launcher $env:TAG" --generate-notes
+            gh release create $env:TAG @assets --draft --title "$env:TAG" --generate-notes
           }

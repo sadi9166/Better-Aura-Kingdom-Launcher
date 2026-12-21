@@ -2,6 +2,7 @@
 //! Video, Audio, Language, Accounts, Game, Themes, About.
 
 use crate::assets::AssetCache;
+use crate::prefs::LauncherPrefs;
 use crate::renderer::RendererChoice;
 use crate::celestial::{self, CelestialVariant};
 use akos_core::accounts::ProfileInfo;
@@ -149,6 +150,7 @@ pub struct OptionsActions {
     pub delete_account: Option<String>,
     pub create_shortcut: Option<(String, bool)>,
     pub browse_game_dir: bool,
+    pub open_game_dir: bool,
     pub save_game_dir: Option<String>,
     pub set_theme: Option<String>,
     pub open_url: Option<String>,
@@ -158,6 +160,9 @@ pub struct OptionsActions {
     pub set_update_prefs: Option<(UpdateMode, Option<String>)>,
     pub set_renderer: Option<RendererChoice>,
     pub restart_launcher: bool,
+    pub set_launcher_prefs: Option<LauncherPrefs>,
+    pub check_compact: bool,
+    pub apply_compact: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -469,6 +474,10 @@ pub fn draw_options_modal(
     profiles: &[ProfileInfo],
     updater: &UpdaterUiState,
     renderer_info: &RendererUiInfo,
+    launcher_prefs: &LauncherPrefs,
+    compact_summary: &str,
+    compact_has_work: bool,
+    busy: bool,
     opt: &mut OptionsModalState,
 ) -> OptionsActions {
     let mut actions = OptionsActions::default();
@@ -627,6 +636,10 @@ pub fn draw_options_modal(
                                 game_dir,
                                 game_dir_source,
                                 renderer_info,
+                                launcher_prefs,
+                                compact_summary,
+                                compact_has_work,
+                                busy,
                                 &mut actions,
                             );
                         }
@@ -1116,6 +1129,10 @@ fn draw_game_tab(
     game_dir: Option<&str>,
     game_dir_source: &str,
     renderer_info: &RendererUiInfo,
+    launcher_prefs: &LauncherPrefs,
+    compact_summary: &str,
+    compact_has_work: bool,
+    busy: bool,
     actions: &mut OptionsActions,
 ) {
     let src_label = match game_dir_source {
@@ -1131,6 +1148,19 @@ fn draw_game_tab(
                 .color(mc.text),
         );
         draw_active_pill(ui, src_label, mc);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let open_btn = egui::Button::new(
+                egui::RichText::new("Open Folder")
+                    .size(11.5)
+                    .color(mc.btn_text),
+            )
+            .fill(mc.btn_fill)
+            .stroke(Stroke::new(1.0_f32, mc.btn_border))
+            .min_size(vec2(92.0, 24.0));
+            if ui.add_enabled(game_dir.is_some(), open_btn).clicked() {
+                actions.open_game_dir = true;
+            }
+        });
     });
     if let Some(d) = game_dir {
         if d.trim() != opt.dir_draft.trim() {
@@ -1180,6 +1210,83 @@ fn draw_game_tab(
         .size(11.5)
         .color(mc.muted),
     );
+
+    ui.add_space(16.0);
+    let (sep_g, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [pos2(sep_g.min.x, sep_g.center().y), pos2(sep_g.max.x, sep_g.center().y)],
+        Stroke::new(1.0_f32, mc.line_soft),
+    );
+    ui.add_space(14.0);
+
+    ui.label(
+        egui::RichText::new("Game Updates & PKG Maintenance")
+            .font(sb_font(12.5))
+            .color(mc.text),
+    );
+    ui.add_space(6.0);
+    let mut prefs_next = *launcher_prefs;
+    let mut prefs_changed = false;
+    if ui
+        .checkbox(
+            &mut prefs_next.auto_update_game,
+            egui::RichText::new("Auto-update game on launch (when game client is closed)")
+                .size(12.0)
+                .color(mc.text_soft),
+        )
+        .changed()
+    {
+        prefs_changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut prefs_next.compact_before_scan,
+            egui::RichText::new("Compact dirty PKGs before Full Scan (reclaim dead space)")
+                .size(12.0)
+                .color(mc.text_soft),
+        )
+        .changed()
+    {
+        prefs_changed = true;
+    }
+    if prefs_changed {
+        actions.set_launcher_prefs = Some(prefs_next);
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let can_check = game_dir.is_some() && !busy;
+        let chk_btn = egui::Button::new(
+            egui::RichText::new("Check Dead Space")
+                .size(12.0)
+                .color(mc.btn_text),
+        )
+        .fill(mc.btn_fill)
+        .stroke(Stroke::new(1.0_f32, mc.btn_border))
+        .min_size(vec2(126.0, 28.0));
+        if ui.add_enabled(can_check, chk_btn).clicked() {
+            actions.check_compact = true;
+        }
+        let can_compact = game_dir.is_some() && compact_has_work && !busy;
+        let cmp_btn = egui::Button::new(
+            egui::RichText::new("Compact PKGs")
+                .font(sb_font(12.0))
+                .color(mc.accent_btn_text),
+        )
+        .fill(mc.accent_btn_fill)
+        .stroke(Stroke::new(1.0_f32, mc.accent_btn_border))
+        .min_size(vec2(116.0, 28.0));
+        if ui.add_enabled(can_compact, cmp_btn).clicked() {
+            actions.apply_compact = true;
+        }
+        if !compact_summary.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(compact_summary)
+                    .size(11.5)
+                    .color(mc.muted),
+            );
+        }
+    });
 
     ui.add_space(16.0);
     let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());

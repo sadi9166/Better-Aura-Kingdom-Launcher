@@ -263,21 +263,38 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(ref name) = profile {
                 let loc = accounts::read_client_locate(&game);
+                let _lock = LaunchLock::acquire();
                 accounts::select(&state, &game, name, loc.as_deref())?;
                 println!("Account profile switched to \"{name}\".");
+                if dry_run {
+                    println!("Dry run: skipping game.bin launch.");
+                    return Ok(());
+                }
+                Command::new(game.join("game.bin"))
+                    .arg("EasyFun")
+                    .current_dir(&game)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("Could not start game.bin")?;
+                println!("Launched game.bin.");
+                // Hold the cross-process lock briefly so rapid multi-shortcut launches
+                // do not overwrite res\Account.ini before this game.bin reads it.
+                std::thread::sleep(std::time::Duration::from_millis(3500));
+            } else {
+                if dry_run {
+                    println!("Dry run: skipping game.bin launch.");
+                    return Ok(());
+                }
+                Command::new(game.join("game.bin"))
+                    .arg("EasyFun")
+                    .current_dir(&game)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("Could not start game.bin")?;
+                println!("Launched game.bin.");
             }
-            if dry_run {
-                println!("Dry run: skipping game.bin launch.");
-                return Ok(());
-            }
-            Command::new(game.join("game.bin"))
-                .arg("EasyFun")
-                .current_dir(&game)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("Could not start game.bin")?;
-            println!("Launched game.bin.");
             if keep_open {
                 println!("\nPress Enter to close...");
                 let mut buf = String::new();
@@ -286,4 +303,81 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+struct LaunchLock(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl LaunchLock {
+    fn acquire() -> Option<Self> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(
+                lp_mutex_attributes: *const core::ffi::c_void,
+                b_initial_owner: i32,
+                lp_name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn WaitForSingleObject(h_handle: *mut core::ffi::c_void, dw_milliseconds: u32) -> u32;
+        }
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_ABANDONED: u32 = 0x0000_0080;
+
+        let name: Vec<u16> = "Local\\AkosLauncher_LaunchLock\0".encode_utf16().collect();
+        unsafe {
+            let h = CreateMutexW(core::ptr::null(), 0, name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            let wait = WaitForSingleObject(h, INFINITE);
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                Some(Self(h))
+            } else {
+                #[link(name = "kernel32")]
+                extern "system" {
+                    fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+                }
+                let _ = CloseHandle(h);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LaunchLock {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReleaseMutex(h_mutex: *mut core::ffi::c_void) -> i32;
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct LaunchLock;
+
+#[cfg(not(windows))]
+impl LaunchLock {
+    fn acquire() -> Option<Self> {
+        Some(Self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_lock_acquires_and_drops() {
+        let lock = LaunchLock::acquire();
+        assert!(lock.is_some());
+        drop(lock);
+    }
 }

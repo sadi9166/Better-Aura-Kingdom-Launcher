@@ -16,6 +16,7 @@ pub struct OfficialFrameState<'a> {
     pub theme_id: &'a str,
     pub sprite_set: SpriteSet,
     pub status: &'a str,
+    pub status_alert: bool,
     pub b1: f32,
     pub b2: f32,
     pub busy: bool,
@@ -137,7 +138,7 @@ pub fn render_official(
     // Status text (Arial matching Launcher.exe and v1)
     let arial_115 = FontId::new(11.5, FontFamily::Name("arial".into()));
     let arial_11 = FontId::new(11.0, FontFamily::Name("arial".into()));
-    let status_w = if state.show_update_btn { 475.0 } else { 565.0 };
+    let status_w = if state.show_update_btn { 460.0 } else { 565.0 };
     let status_rect = Rect::from_min_size(pos2(94.0, 541.0), vec2(status_w, 18.0));
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(status_rect), |ui| {
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -145,34 +146,54 @@ pub fn render_official(
                 egui::Label::new(
                     egui::RichText::new(state.status)
                         .font(arial_115.clone())
-                        .color(Color32::from_rgb(0x22, 0x22, 0x22)),
+                        .color(if state.status_alert {
+                            Color32::from_rgb(0xc0, 0x26, 0x26)
+                        } else {
+                            Color32::from_rgb(0x22, 0x22, 0x22)
+                        }),
                 )
                 .truncate(),
             );
         });
     });
 
-    // Conditional Game Update button (matches official purple button at 577, 540).
+    // Conditional Game Update button, flush right-aligned to the progress bars (right = 671)
+    // and styled to match Sprite Set A vs. Set B.
     if state.show_update_btn {
-        let upd_rect = Rect::from_min_size(pos2(577.0, 540.0), vec2(110.0, 20.0));
+        let upd_rect = Rect::from_min_size(pos2(561.0, 540.0), vec2(110.0, 20.0));
         let label = if state.update_armed {
             "Click to confirm"
         } else {
             "Update"
         };
+        let (fill, border) = match state.sprite_set {
+            SpriteSet::SetA => (
+                Color32::from_rgb(0x8f, 0x6b, 0x29),
+                Color32::from_rgb(0x6b, 0x4f, 0x1b),
+            ),
+            _ => (
+                Color32::from_rgb(0x48, 0x5d, 0x8a),
+                Color32::from_rgb(0x37, 0x48, 0x6d),
+            ),
+        };
+        let enabled = !state.busy && !state.needs_dir;
         let btn = egui::Button::new(
             egui::RichText::new(label)
                 .font(arial_11.clone())
                 .color(Color32::WHITE),
         )
-        .fill(Color32::from_rgb(0x7a, 0x3f, 0x86))
-        .stroke(Stroke::NONE)
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(4));
-        let resp = ui.put(upd_rect, btn);
-        if resp.hovered() && !state.busy && !state.needs_dir {
+        let resp = ui
+            .allocate_new_ui(egui::UiBuilder::new().max_rect(upd_rect), |ui| {
+                ui.add_enabled_ui(enabled, |ui| ui.add_sized(upd_rect.size(), btn)).inner
+            })
+            .inner;
+        if resp.hovered() && enabled {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if resp.clicked() && !state.busy && !state.needs_dir {
+        if resp.clicked() && enabled {
             actions.update = true;
         }
     }

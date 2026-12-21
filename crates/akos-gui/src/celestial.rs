@@ -142,6 +142,7 @@ impl Palette {
 pub struct CelestialFrameState<'a> {
     pub variant: CelestialVariant,
     pub status: &'a str,
+    pub status_alert: bool,
     pub b1: f32,
     pub b2: f32,
     pub busy: bool,
@@ -909,7 +910,15 @@ pub fn render_celestial(
             egui::Label::new(
                 egui::RichText::new(state.status)
                     .size(12.0)
-                    .color(p.text),
+                    .color(if state.status_alert {
+                        if p.is_light {
+                            Color32::from_rgb(0xdc, 0x26, 0x26)
+                        } else {
+                            Color32::from_rgb(0xf8, 0x71, 0x71)
+                        }
+                    } else {
+                        p.text
+                    }),
             )
             .truncate(),
         );

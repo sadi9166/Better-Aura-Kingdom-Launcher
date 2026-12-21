@@ -5,6 +5,7 @@ mod celestial;
 mod news_view;
 mod official;
 mod options_modal;
+mod prefs;
 mod renderer;
 
 use akos_core::accounts::ProfileInfo;
@@ -12,7 +13,7 @@ use akos_core::news::NewsCategory;
 use akos_core::self_update::{ReleaseInfo, UpdateCheckResult, UpdateMode, UpdatePrefs};
 use akos_core::theme::{self, SpriteSet};
 use akos_core::{
-    accounts, default_state_dir, ini, net, proc as game_proc, self_update, update,
+    accounts, compact, default_state_dir, ini, net, proc as game_proc, self_update, update,
     validate_game_dir, verify, Event,
 };
 use assets::AssetCache;
@@ -21,6 +22,7 @@ use eframe::egui::{self, Color32, CornerRadius, Rgba, Stroke, ViewportBuilder, V
 use news_view::NewsState;
 use options_modal::{OptTab, OptionsModalState, RendererUiInfo, UpdaterUiState};
 use official::{OfficialFrameState, CANVAS_H, CANVAS_W};
+use prefs::LauncherPrefs;
 use renderer::StartupPlan;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -248,12 +250,15 @@ fn native_pick_folder(_initial: Option<&str>) -> Option<String> {
 
 enum WorkerMsg {
     Stage(String),
+    AlertStage(String),
     Progress { done: usize, total: usize },
     File(String),
     Done {
         status: String,
         stale: bool,
         show_update_btn: bool,
+        auto_trigger_update: bool,
+        alert: bool,
     },
     Error(String),
 }
@@ -276,6 +281,7 @@ struct AkosGuiApp {
     upd_rx: Receiver<UpdaterMsg>,
 
     status: String,
+    status_alert: bool,
     stage: String,
     cur_file: String,
     phase_base: f32,
@@ -299,6 +305,10 @@ struct AkosGuiApp {
     news: NewsState,
 
     renderer_info: RendererUiInfo,
+    launcher_prefs: LauncherPrefs,
+    compact_summary: String,
+    compact_dirty_count: usize,
+    compact_reclaimable_mb: f64,
     first_frame_cleared: bool,
     wgpu_region_key: Option<(String, bool, bool)>,
 }
@@ -340,6 +350,7 @@ impl AkosGuiApp {
             upd_rx,
 
             status: "Starting…".to_string(),
+            status_alert: false,
             stage: String::new(),
             cur_file: String::new(),
             phase_base: 0.0,
@@ -368,6 +379,10 @@ impl AkosGuiApp {
                 cli_override: plan.cli_override,
                 fallback_notice: plan.fallback_notice,
             },
+            launcher_prefs: prefs::load(&default_state_dir()),
+            compact_summary: String::new(),
+            compact_dirty_count: 0,
+            compact_reclaimable_mb: 0.0,
             first_frame_cleared: false,
             wgpu_region_key: None,
         };
@@ -421,6 +436,7 @@ impl AkosGuiApp {
 
     fn begin_job(&mut self, text: &str, base: f32, span: f32) {
         self.busy = true;
+        self.status_alert = false;
         self.stage = text.to_string();
         self.cur_file.clear();
         self.status = text.to_string();
@@ -437,6 +453,7 @@ impl AkosGuiApp {
         if self.busy {
             return;
         }
+        let auto_update = self.launcher_prefs.auto_update_game;
         self.begin_job("Checking for updates…", 0.0, 1.0);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -458,10 +475,11 @@ impl AkosGuiApp {
 
             if update::pending(&cfg) {
                 let _ = tx.send(WorkerMsg::Done {
-                    status: "A previous update was interrupted. Press Update to restore and retry."
-                        .to_string(),
+                    status: "Previous update interrupted. Press Update to restore.".to_string(),
                     stale: true,
                     show_update_btn: true,
+                    auto_trigger_update: false,
+                    alert: true,
                 });
                 ctx.request_repaint();
                 return;
@@ -472,19 +490,31 @@ impl AkosGuiApp {
                     let count = p.items.len();
                     let stale = count > 0;
                     let extra = if p.launcher_update {
-                        " (a new official Launcher.exe exists; not applied)"
+                        " (new Launcher.exe skipped)"
                     } else {
                         ""
                     };
+                    let mut auto_trigger_update = false;
+                    let mut alert = false;
                     let msg = if stale {
-                        format!("{count} files need updating{extra}")
+                        if auto_update && !game_proc::running() {
+                            auto_trigger_update = true;
+                            format!("{count} files need updating — starting update…")
+                        } else if auto_update {
+                            alert = true;
+                            format!("{count} files need updating — close game to update.")
+                        } else {
+                            format!("{count} files need updating{extra}")
+                        }
                     } else {
                         format!("Check for Updates Complete!{extra}")
                     };
                     let _ = tx.send(WorkerMsg::Done {
                         status: msg,
                         stale,
-                        show_update_btn: stale,
+                        show_update_btn: stale && !auto_trigger_update,
+                        auto_trigger_update,
+                        alert,
                     });
                 }
                 Err(e) => {
@@ -502,6 +532,7 @@ impl AkosGuiApp {
         if self.busy {
             return;
         }
+        let compact_first = self.launcher_prefs.compact_before_scan;
         self.begin_job("Verifying game files…", 0.0, 0.85);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -520,6 +551,32 @@ impl AkosGuiApp {
                 }
                 ctx.request_repaint();
             };
+
+            if compact_first {
+                if game_proc::running() {
+                    for secs in [3, 2, 1] {
+                        let _ = tx.send(WorkerMsg::AlertStage(format!(
+                            "PKG compaction skipped (game running) — read-only scan in {secs}…"
+                        )));
+                        ctx.request_repaint();
+                        std::thread::sleep(Duration::from_millis(800));
+                    }
+                    let _ = tx.send(WorkerMsg::Stage("Verifying game files…".to_string()));
+                    ctx.request_repaint();
+                } else if let Ok(cp) = compact::plan_with_threshold(&cfg.game, 1_048_576) {
+                    if !cp.dirty_pkgs.is_empty() {
+                        let _ = tx.send(WorkerMsg::AlertStage("Rebuilding dirty PKGs…".to_string()));
+                        ctx.request_repaint();
+                        if let Err(e) = compact::apply_with_threshold(&cfg, 1_048_576, &ev) {
+                            let _ = tx.send(WorkerMsg::Error(format!("{e:#}")));
+                            ctx.request_repaint();
+                            return;
+                        }
+                        let _ = tx.send(WorkerMsg::Stage("Verifying game files…".to_string()));
+                        ctx.request_repaint();
+                    }
+                }
+            }
 
             let r = match verify::verify(&cfg.game.join("pkg"), 0, &ev) {
                 Ok(r) => r,
@@ -553,10 +610,11 @@ impl AkosGuiApp {
             ctx.request_repaint();
             if update::pending(&cfg) {
                 let _ = tx.send(WorkerMsg::Done {
-                    status: "A previous update was interrupted. Press Update to restore and retry."
-                        .to_string(),
+                    status: "Previous update interrupted. Press Update to restore.".to_string(),
                     stale: true,
                     show_update_btn: true,
+                    auto_trigger_update: false,
+                    alert: true,
                 });
                 ctx.request_repaint();
                 return;
@@ -565,29 +623,30 @@ impl AkosGuiApp {
             let total_bad = paths.len() + loose_damaged;
             match plan_res {
                 Ok(p) => {
-                    if total_bad > 0 {
-                        let _ = tx.send(WorkerMsg::Done {
-                            status: format!(
-                                "{total_bad} damaged/missing files found ({} pkg, {loose_damaged} loose). Press Update to repair them.",
-                                paths.len()
-                            ),
-                            stale: true,
-                            show_update_btn: true,
-                        });
+                    let count = p.items.len();
+                    let stale = count > 0 || total_bad > 0;
+                    let extra = if p.launcher_update {
+                        " (new Launcher.exe skipped)"
                     } else {
-                        let count = p.items.len();
-                        let stale = count > 0;
-                        let msg = if stale {
-                            format!("Full scan passed. {count} files need updating")
-                        } else {
-                            "Full scan passed. Check for Updates Complete!".to_string()
-                        };
-                        let _ = tx.send(WorkerMsg::Done {
-                            status: msg,
-                            stale,
-                            show_update_btn: stale,
-                        });
-                    }
+                        ""
+                    };
+                    let msg = if count > 0 && total_bad > 0 {
+                        format!(
+                            "{count} files need updating ({} pkg, {loose_damaged} loose){extra}",
+                            paths.len()
+                        )
+                    } else if count > 0 {
+                        format!("Full scan passed. {count} files need updating{extra}")
+                    } else {
+                        format!("Full scan passed. Check for Updates Complete!{extra}")
+                    };
+                    let _ = tx.send(WorkerMsg::Done {
+                        status: msg,
+                        stale,
+                        show_update_btn: stale,
+                        auto_trigger_update: false,
+                        alert: total_bad > 0,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerMsg::Error(format!("{e:#}")));
@@ -602,6 +661,12 @@ impl AkosGuiApp {
             return;
         };
         if self.busy {
+            return;
+        }
+        if game_proc::running() {
+            self.status = "Close the game and official launcher before updating.".to_string();
+            self.status_alert = true;
+            self.update_armed = false;
             return;
         }
         self.begin_job("Downloading updates…", 0.0, 0.9);
@@ -651,16 +716,100 @@ impl AkosGuiApp {
                     status: "Check for Updates Complete!".to_string(),
                     stale: false,
                     show_update_btn: false,
+                    auto_trigger_update: false,
+                    alert: false,
                 });
             } else {
                 let _ = tx.send(WorkerMsg::Done {
                     status: format!(
-                        "{} files could not be downloaded; the game is not fully updated. Try again later.",
+                        "{} file(s) failed to download; try again later.",
                         out.failed.len()
                     ),
                     stale: true,
                     show_update_btn: true,
+                    auto_trigger_update: false,
+                    alert: true,
                 });
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn run_compact_check(&mut self) {
+        let Some(dir) = &self.game_dir else {
+            self.compact_summary = "Select a game folder first.".to_string();
+            return;
+        };
+        match compact::plan_with_threshold(dir, 1_048_576) {
+            Ok(p) => {
+                self.compact_dirty_count = p.dirty_pkgs.len();
+                self.compact_reclaimable_mb = p.reclaimable_bytes as f64 / 1_048_576.0;
+                self.compact_summary = if self.compact_dirty_count == 0 {
+                    "No dirty PKGs (>= 1 MB waste) found.".to_string()
+                } else {
+                    format!(
+                        "{} dirty pkg(s), {:.1} MB reclaimable.",
+                        self.compact_dirty_count, self.compact_reclaimable_mb
+                    )
+                };
+            }
+            Err(e) => {
+                self.compact_dirty_count = 0;
+                self.compact_reclaimable_mb = 0.0;
+                self.compact_summary = format!("Check failed: {e:#}");
+            }
+        }
+    }
+
+    fn spawn_compact_apply(&mut self, ctx: egui::Context) {
+        let Some(cfg) = self.make_cfg() else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        if game_proc::running() {
+            self.compact_summary =
+                "Close the game and official launcher before compacting PKGs.".to_string();
+            return;
+        }
+        self.begin_job("Rebuilding dirty PKGs…", 0.0, 1.0);
+        self.status_alert = true;
+        self.compact_summary = "Compacting PKGs…".to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let ev = |e: Event<'_>| {
+                match e {
+                    Event::Stage(s) => {
+                        let _ = tx.send(WorkerMsg::Stage(s.to_string()));
+                    }
+                    Event::Progress { done, total } => {
+                        let _ = tx.send(WorkerMsg::Progress { done, total });
+                    }
+                    Event::File(p) => {
+                        let _ = tx.send(WorkerMsg::File(p.to_string()));
+                    }
+                    _ => {}
+                }
+                ctx.request_repaint();
+            };
+            match compact::apply_with_threshold(&cfg, 1_048_576, &ev) {
+                Ok(out) => {
+                    let mb = out.reclaimed_bytes as f64 / 1_048_576.0;
+                    let _ = tx.send(WorkerMsg::Done {
+                        status: format!(
+                            "Compacted {} pkg(s), reclaimed {mb:.1} MB.",
+                            out.compacted_pkgs
+                        ),
+                        stale: false,
+                        show_update_btn: false,
+                        auto_trigger_update: false,
+                        alert: false,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::Error(format!("{e:#}")));
+                }
             }
             ctx.request_repaint();
         });
@@ -712,6 +861,14 @@ impl AkosGuiApp {
                     self.stage = s.clone();
                     self.cur_file.clear();
                     self.status = s;
+                    self.status_alert = false;
+                    self.b2 = 0.0;
+                }
+                WorkerMsg::AlertStage(s) => {
+                    self.stage = s.clone();
+                    self.cur_file.clear();
+                    self.status = s;
+                    self.status_alert = true;
                     self.b2 = 0.0;
                 }
                 WorkerMsg::Progress { done, total } => {
@@ -734,19 +891,31 @@ impl AkosGuiApp {
                     status,
                     stale,
                     show_update_btn,
+                    auto_trigger_update,
+                    alert,
                 } => {
                     self.busy = false;
                     self.stale = stale;
                     self.show_update_btn = show_update_btn;
-                    self.status = status;
+                    self.status = status.clone();
+                    self.status_alert = alert;
+                    if status.starts_with("Compacted ") {
+                        self.compact_dirty_count = 0;
+                        self.compact_reclaimable_mb = 0.0;
+                        self.compact_summary = status;
+                    }
                     let fill = if stale { 0.0 } else { 1.0 };
                     self.b1 = fill;
                     self.b2 = fill;
                     trim_working_set();
+                    if auto_trigger_update {
+                        self.spawn_update(ctx.clone());
+                    }
                 }
                 WorkerMsg::Error(e) => {
                     self.busy = false;
                     self.stale = true;
+                    self.status_alert = true;
                     if e.contains("interrupted") {
                         self.show_update_btn = true;
                     }
@@ -1051,6 +1220,7 @@ impl eframe::App for AkosGuiApp {
                     theme_id: &self.active_theme,
                     sprite_set: self.sprite_set(),
                     status: &self.status,
+                    status_alert: self.status_alert,
                     b1: self.b1,
                     b2: self.b2,
                     busy: self.busy,
@@ -1069,6 +1239,7 @@ impl eframe::App for AkosGuiApp {
                 let state = CelestialFrameState {
                     variant: cel_variant,
                     status: &self.status,
+                    status_alert: self.status_alert,
                     b1: self.b1,
                     b2: self.b2,
                     busy: self.busy,
@@ -1160,6 +1331,10 @@ impl eframe::App for AkosGuiApp {
             &self.profiles,
             &self.updater,
             &self.renderer_info,
+            &self.launcher_prefs,
+            &self.compact_summary,
+            self.compact_dirty_count > 0,
+            self.busy,
             &mut self.options,
         );
         self.handle_options_actions(opt_actions, ctx);
@@ -1284,6 +1459,11 @@ impl AkosGuiApp {
                 self.options.dir_err.clear();
             }
         }
+        if a.open_game_dir {
+            if let Some(dir) = &self.game_dir {
+                let _ = Command::new("explorer.exe").arg(dir).spawn();
+            }
+        }
         if let Some(new_dir) = a.save_game_dir {
             let trimmed = new_dir.trim();
             let path = PathBuf::from(trimmed);
@@ -1399,6 +1579,20 @@ impl AkosGuiApp {
             } else {
                 std::process::exit(0);
             }
+        }
+        if let Some(p) = a.set_launcher_prefs {
+            if let Err(e) = prefs::save(&default_state_dir(), &p) {
+                self.options.msg = format!("Failed to save preferences: {e}");
+                self.options.msg_is_err = true;
+            } else {
+                self.launcher_prefs = p;
+            }
+        }
+        if a.check_compact {
+            self.run_compact_check();
+        }
+        if a.apply_compact {
+            self.spawn_compact_apply(ctx.clone());
         }
     }
 }

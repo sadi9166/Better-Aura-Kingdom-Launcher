@@ -193,6 +193,92 @@ pub fn save(path: &Path, changes: &HashMap<String, String>) -> Result<usize, Str
     Ok(n)
 }
 
+/// Official default `client.ini` matching `Launcher.exe` (`FUN_004464f0` + `FUN_00449030`).
+const DEFAULT_CLIENT_INI: &str = "\r\n\r\n[Server]\r\n\
+Partition=1\r\n\
+\r\n\r\n[Option]\r\n\
+FullScreenMode=0\r\n\
+ScreenWidth=1600\r\n\
+ScreenHeight=900\r\n\
+ScreenFrequency=60\r\n\
+FXAA=2\r\n\
+ViewCharacterRange=40\r\n\
+ViewRange=5\r\n\
+CharacterEffectNum=25\r\n\
+ShadowType=0\r\n\
+SceneShadow=2\r\n\
+CharacterTexture=1\r\n\
+SceneTexture=2\r\n\
+WaterReflectType=2\r\n\
+Gamma=0.000000\r\n\
+PPMonochrome=1\r\n\
+PPSepia=1\r\n\
+PPDepthOfField=1\r\n\
+PPGodRay=1\r\n\
+PPSSAO=1\r\n\
+PPRealTimeShadow=1\r\n\
+OutlineShader=1\r\n\
+BloomShader=1\r\n\
+OcclusionQuery=1\r\n\
+ColorGrading=1\r\n\
+FpsForegroundValue=120\r\n\
+FpsBackgroundValue=30\r\n\
+Instancing=1\r\n\
+PrecacheKFM=1\r\n\
+UseMappedFile=0\r\n\
+WeedRange=4\r\n\
+OpenMP=1\r\n\
+UITextureCaching=1\r\n\
+BelowNormalLoading=0\r\n\
+Direct3D=1\r\n\
+ParticlesInstancing=0\r\n\
+SoftParticles=0\r\n\
+SubSample=2\r\n\
+HitShake=2\r\n\
+SceneObjectInstance=1\r\n\
+DepthOfFieldMode=1\r\n\
+TerrainShadowShow=0\r\n\
+MemoryKillerSwitch=0\r\n\
+FPSCheck=0\r\n\
+BGMVolume=0.5\r\n\
+SoundVolume=0.5\r\n\
+SoundMute=0\r\n\
+BGMMute=0\r\n\
+SFXMute=0\r\n\
+MouseSpeed=10\r\n\
+UIEffect=0\r\n\
+UILock=0\r\n\
+\r\n[Channel]\r\n\
+ChannelConfig=\r\n\
+ChannelSize=\r\n\
+ChannelOutTab=\r\n\
+QuestTraceFrame=1\r\n\
+ChannelVersion=0\r\n\
+\r\n[MapOption]\r\n\
+NotifyTip=1\r\n\
+Account=\r\n\
+\r\n[ToonShader]\r\n\
+BackLight=1\r\n\
+\r\n[Other]\r\n\
+MountID=0\r\n\
+SimplifyTip=0\r\n\
+Locate=US\r\n";
+
+/// Creates a default `client.ini` atomically if missing or empty.
+/// Returns `Ok(true)` if created, `Ok(false)` if an existing non-empty file was left untouched.
+pub fn ensure_default_client_ini(game_dir: &Path) -> Result<bool, String> {
+    let path = game_dir.join("client.ini");
+    if path.is_file() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+        return Ok(false);
+    }
+    let tmp = game_dir.join("client.ini.tmp");
+    std::fs::write(&tmp, DEFAULT_CLIENT_INI.as_bytes())
+        .map_err(|e| format!("cannot write default client.ini: {e}"))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("cannot create client.ini: {e}"))?;
+    Ok(true)
+}
+
 /// Mirrors `Launcher.exe` (`FUN_004331a0` + `FUN_00433330`): when `Locate` changes between
 /// `US`, `DE`, `FR`, `ES`, save the current `res/Account.ini` to `res/Account_<old>.ini`, then
 /// load `res/Account_<new>.ini` into `res/Account.ini` (or truncate it if no saved file exists).
@@ -316,5 +402,28 @@ mod tests {
         assert_eq!(video_preset("Low").unwrap().len(), 21);
         assert_eq!(video_preset("Default"), video_preset("Max"));
         assert!(video_preset("unknown").is_none());
+    }
+
+    #[test]
+    fn ensures_default_client_ini_without_overwriting() {
+        let game = temp_game("default");
+        let path = game.join("client.ini");
+        assert!(!path.exists());
+
+        assert!(ensure_default_client_ini(&game).unwrap());
+        assert!(path.is_file());
+        let parsed = read(&path).unwrap();
+        assert_eq!(parsed.get("ScreenWidth").map(String::as_str), Some("1600"));
+        assert_eq!(parsed.get("ScreenHeight").map(String::as_str), Some("900"));
+        assert_eq!(parsed.get("Locate").map(String::as_str), Some("US"));
+        assert_eq!(parsed.get("BGMVolume").map(String::as_str), Some("0.5"));
+
+        // Existing non-empty file is preserved untouched.
+        let custom = b"[Option]\r\nScreenWidth=1280\r\n";
+        fs::write(&path, custom).unwrap();
+        assert!(!ensure_default_client_ini(&game).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), custom);
+
+        let _ = fs::remove_dir_all(&game);
     }
 }

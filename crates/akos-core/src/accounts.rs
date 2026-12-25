@@ -22,6 +22,8 @@ pub struct ProfileInfo {
     pub last_used_locate: Option<String>,
     /// True if this profile's raw bytes match the current `<game>/res/Account.ini`.
     pub is_active: bool,
+    /// True if a companion `<profile>.client.ini` snapshot exists alongside this profile.
+    pub has_client_ini: bool,
 }
 
 pub fn accounts_dir(state: &Path) -> PathBuf {
@@ -42,11 +44,25 @@ pub fn validate_name(name: &str) -> Result<String> {
         !RESERVED.contains(&t.to_ascii_lowercase().as_str()),
         "Profile name '{t}' is reserved."
     );
+    ensure!(
+        !t.to_ascii_lowercase().ends_with(".client"),
+        "Profile name cannot end with '.client'."
+    );
     Ok(t.to_string())
 }
 
 fn profile_path(state: &Path, name: &str) -> PathBuf {
     accounts_dir(state).join(format!("{name}.ini"))
+}
+
+fn client_ini_profile_path(state: &Path, name: &str) -> PathBuf {
+    accounts_dir(state).join(format!("{name}.client.ini"))
+}
+
+fn is_companion_client_ini(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".client.ini"))
 }
 
 fn meta_path(state: &Path) -> PathBuf {
@@ -114,7 +130,7 @@ pub fn list(state: &Path, game: &Path) -> Result<Vec<ProfileInfo>> {
     let mut names: Vec<(String, PathBuf)> = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let path = entry?.path();
-        if !path.is_file() {
+        if !path.is_file() || is_companion_client_ini(&path) {
             continue;
         }
         let is_ini = path
@@ -140,6 +156,7 @@ pub fn list(state: &Path, game: &Path) -> Result<Vec<ProfileInfo>> {
         profiles.push(ProfileInfo {
             last_used_locate: meta.get(&name).cloned(),
             is_active: false,
+            has_client_ini: client_ini_profile_path(state, &name).is_file(),
             name,
         });
     }
@@ -162,6 +179,18 @@ pub fn list(state: &Path, game: &Path) -> Result<Vec<ProfileInfo>> {
 
 /// Snapshots the current `<game>/res/Account.ini` verbatim into `<state>/accounts/<name>.ini`.
 pub fn save_current(state: &Path, game: &Path, name: &str, locate: Option<&str>) -> Result<ProfileInfo> {
+    save_current_with_options(state, game, name, locate, false)
+}
+
+/// Snapshots `<game>/res/Account.ini` verbatim, and optionally saves `<game>/client.ini`
+/// alongside it as `<state>/accounts/<name>.client.ini`.
+pub fn save_current_with_options(
+    state: &Path,
+    game: &Path,
+    name: &str,
+    locate: Option<&str>,
+    include_client_ini: bool,
+) -> Result<ProfileInfo> {
     let clean = validate_name(name)?;
     let src = game.join("res/Account.ini");
     let bytes = fs::read(&src).map_err(|_| {
@@ -175,6 +204,15 @@ pub fn save_current(state: &Path, game: &Path, name: &str, locate: Option<&str>)
     fs::create_dir_all(accounts_dir(state))?;
     update::replace(&profile_path(state, &clean), &bytes)?;
 
+    let companion = client_ini_profile_path(state, &clean);
+    if include_client_ini {
+        let client_bytes = fs::read(game.join("client.ini"))
+            .map_err(|_| anyhow::anyhow!("client.ini not found in game folder."))?;
+        update::replace(&companion, &client_bytes)?;
+    } else if companion.is_file() {
+        let _ = fs::remove_file(&companion);
+    }
+
     let mut meta = read_meta(state);
     let loc = normalize_locate(locate);
     if let Some(ref l) = loc {
@@ -184,14 +222,16 @@ pub fn save_current(state: &Path, game: &Path, name: &str, locate: Option<&str>)
     write_active_hint(state, &clean)?;
 
     Ok(ProfileInfo {
+        last_used_locate: meta.get(&clean).cloned().or(loc),
+        has_client_ini: include_client_ini,
         name: clean,
-        last_used_locate: meta.get(&name.trim().to_string()).cloned().or(loc),
         is_active: true,
     })
 }
 
 /// Atomically swaps `<state>/accounts/<name>.ini` into `<game>/res/Account.ini` (and syncs
 /// `<game>/res/Account_<lang>.ini` when `locate` is one of `US`/`DE`/`FR`/`ES`).
+/// If a companion `<name>.client.ini` snapshot exists, it is also restored verbatim.
 pub fn select(state: &Path, game: &Path, name: &str, locate: Option<&str>) -> Result<ProfileInfo> {
     let clean = validate_name(name)?;
     let src = profile_path(state, &clean);
@@ -200,6 +240,14 @@ pub fn select(state: &Path, game: &Path, name: &str, locate: Option<&str>) -> Re
     let res_dir = game.join("res");
     fs::create_dir_all(&res_dir)?;
     update::replace(&res_dir.join("Account.ini"), &bytes)?;
+
+    let companion = client_ini_profile_path(state, &clean);
+    let has_client_ini = companion.is_file();
+    if has_client_ini {
+        let client_bytes = fs::read(&companion)
+            .with_context(|| format!("client.ini snapshot for '{clean}' could not be read"))?;
+        update::replace(&game.join("client.ini"), &client_bytes)?;
+    }
 
     let loc = normalize_locate(locate);
     if let Some(ref l) = loc {
@@ -218,6 +266,7 @@ pub fn select(state: &Path, game: &Path, name: &str, locate: Option<&str>) -> Re
 
     Ok(ProfileInfo {
         last_used_locate: meta.get(&clean).cloned().or(loc),
+        has_client_ini,
         name: clean,
         is_active: true,
     })
@@ -237,7 +286,9 @@ pub fn rename(state: &Path, old_name: &str, new_name: &str) -> Result<()> {
     if !old.eq_ignore_ascii_case(&new) && dir.is_dir() {
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ini")) {
+            if !is_companion_client_ini(&path)
+                && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ini"))
+            {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     if stem.eq_ignore_ascii_case(&new) {
                         bail!("Account profile '{new}' already exists.");
@@ -249,6 +300,11 @@ pub fn rename(state: &Path, old_name: &str, new_name: &str) -> Result<()> {
 
     fs::rename(&old_path, profile_path(state, &new))
         .with_context(|| format!("cannot rename '{old}' to '{new}'"))?;
+
+    let old_client = client_ini_profile_path(state, &old);
+    if old_client.is_file() {
+        let _ = fs::rename(&old_client, client_ini_profile_path(state, &new));
+    }
 
     let mut meta = read_meta(state);
     if let Some(v) = meta.remove(&old) {
@@ -292,6 +348,10 @@ pub fn delete(state: &Path, name: &str) -> Result<()> {
     let mut meta = read_meta(state);
     if meta.remove(&clean).is_some() {
         write_meta(state, &meta)?;
+    }
+    let companion = client_ini_profile_path(state, &clean);
+    if companion.is_file() {
+        let _ = fs::remove_file(&companion);
     }
     if read_active_hint(state).is_some_and(|h| h.eq_ignore_ascii_case(&clean)) {
         let _ = fs::remove_file(active_path(state));
@@ -389,6 +449,54 @@ mod tests {
         let raw: &[u8] = b"[Other]\r\n// \xa4\xa4\xa4\xe5 Locate=FR\r\nLocate=us\r\n";
         fs::write(game.join("client.ini"), raw).unwrap();
         assert_eq!(read_client_locate(&game).as_deref(), Some("US"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_restores_renames_and_deletes_companion_client_ini() {
+        let root = temp_root("companion");
+        let (game, state) = (root.join("game"), root.join("state"));
+        let res = game.join("res");
+
+        let main_acct = b"[Account]\r\nUser=main\r\n";
+        let alt_acct = b"[Account]\r\nUser=alt\r\n";
+        let main_cfg = b"[Option]\r\nScreenWidth=1920\r\nScreenHeight=1080\r\n";
+        let alt_cfg = b"[Option]\r\nScreenWidth=1280\r\nScreenHeight=720\r\n";
+
+        fs::write(res.join("Account.ini"), main_acct).unwrap();
+        fs::write(game.join("client.ini"), main_cfg).unwrap();
+        let p_main = save_current_with_options(&state, &game, "Main", Some("US"), true).unwrap();
+        assert!(p_main.has_client_ini);
+
+        fs::write(res.join("Account.ini"), alt_acct).unwrap();
+        fs::write(game.join("client.ini"), alt_cfg).unwrap();
+        let p_alt = save_current_with_options(&state, &game, "Alt", Some("US"), false).unwrap();
+        assert!(!p_alt.has_client_ini);
+
+        // Companion .client.ini must never appear as its own profile.
+        let listed = list(&state, &game).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().find(|p| p.name == "Main").unwrap().has_client_ini);
+        assert!(!listed.iter().find(|p| p.name == "Alt").unwrap().has_client_ini);
+
+        // Selecting Main restores main_cfg verbatim.
+        select(&state, &game, "Main", Some("US")).unwrap();
+        assert_eq!(fs::read(game.join("client.ini")).unwrap(), main_cfg);
+
+        // Selecting Alt (no companion) leaves current client.ini untouched.
+        fs::write(game.join("client.ini"), alt_cfg).unwrap();
+        select(&state, &game, "Alt", Some("US")).unwrap();
+        assert_eq!(fs::read(game.join("client.ini")).unwrap(), alt_cfg);
+
+        // Rename carries over companion .client.ini.
+        rename(&state, "Main", "Primary").unwrap();
+        assert!(client_ini_profile_path(&state, "Primary").is_file());
+        assert!(!client_ini_profile_path(&state, "Main").is_file());
+
+        // Delete cleans up companion .client.ini.
+        delete(&state, "Primary").unwrap();
+        assert!(!client_ini_profile_path(&state, "Primary").is_file());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

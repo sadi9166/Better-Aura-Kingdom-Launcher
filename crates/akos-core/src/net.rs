@@ -25,6 +25,7 @@ impl Source for DirSource {
 pub struct Http {
     agent: ureq::Agent,
     host: String,
+    base_path: String,
 }
 
 impl Http {
@@ -35,7 +36,17 @@ impl Http {
             .max_idle_connections_per_host(16)
             .user_agent("AkosLauncher/0.1")
             .build();
-        Http { agent, host: host.to_string() }
+        Http {
+            agent,
+            host: host.to_string(),
+            base_path: "CLIENT_PATCH_SOURCE".to_string(),
+        }
+    }
+
+    pub fn with_profile(profile: &crate::server::ServerProfile) -> Http {
+        let mut h = Self::new(&profile.patch_host);
+        h.base_path = profile.patch_base_path.trim_matches('/').to_string();
+        h
     }
 
     fn once(&self, url: &str) -> Result<Vec<u8>> {
@@ -56,19 +67,30 @@ impl Http {
 
 /// Builds the patch URL matching `Launcher.exe` (`FUN_0043c130`): replaces `'#'` and `' '` with `'_'`
 /// and appends the minute-resolution cache-buster timestamp.
-pub fn build_url(host: &str, rel: &str, ts: &str) -> String {
+pub fn build_url_with_base(host: &str, base_path: &str, rel: &str, ts: &str) -> String {
     let sanitized: String = rel
         .chars()
         .map(|c| if c == '#' || c == ' ' { '_' } else { c })
         .collect();
-    format!("http://{host}/CLIENT_PATCH_SOURCE/{sanitized}?{ts}")
+    let base = base_path.trim_matches('/');
+    format!("http://{host}/{base}/{sanitized}?{ts}")
+}
+
+/// Builds the patch URL for the default `CLIENT_PATCH_SOURCE` path.
+pub fn build_url(host: &str, rel: &str, ts: &str) -> String {
+    build_url_with_base(host, "CLIENT_PATCH_SOURCE", rel, ts)
 }
 
 impl Source for Http {
     fn fetch(&self, rel: &str) -> Result<Vec<u8>> {
         // The official launcher appends a minute-resolution timestamp as a cache buster; without it
         // a CDN may keep serving a stale version.txt.
-        let url = build_url(&self.host, rel, &stamp(std::time::SystemTime::now()));
+        let url = build_url_with_base(
+            &self.host,
+            &self.base_path,
+            rel,
+            &stamp(std::time::SystemTime::now()),
+        );
         let mut last = anyhow!("no attempt made");
         for attempt in 0..5u64 {
             match self.once(&url) {

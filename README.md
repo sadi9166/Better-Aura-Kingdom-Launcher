@@ -32,8 +32,9 @@ Requires Windows 10 / 11 (x64). Both `akos-launcher.exe` (GUI) and `akos.exe` (C
 - Online-verified Full Scan and patching across `pkg/*.pkg` and loose client files, with atomic staging, backup/rollback, `delfilelist.txt` execution, and stray `.pkg` cleanup.
 - Sequential PKG compaction (`akos compact [--min-waste-mb N] [--apply]`) to reclaim dead space from bloated or empty `.pkg` files.
 - Drive-aware I/O that detects SSD vs. rotational HDD drives and switches to sequential `.pkg` reads on HDDs.
-- Account profile switcher storing raw-byte snapshots in `%LOCALAPPDATA%\AkosLauncher\accounts\` outside the game folder, with multi-boxing launch guards.
-- Options and presets: official Video presets (`Low`, `Med`, `High`, `Max`, `Default`), Audio defaults, language switching (`US`/`FR`/`DE`/`ES`), and safe Big5 `client.ini` editing.
+- Account profile switcher storing raw-byte snapshots in `%LOCALAPPDATA%\AkosLauncher\accounts\` outside the game folder, with optional per-account `client.ini` snapshots and multi-boxing launch guards.
+- Options and presets: official Video presets (`Low`, `Med`, `High`, `Max`, `Default`), Audio defaults, language switching (`US`/`FR`/`DE`/`ES`), safe Big5 `client.ini` editing, and automatic default `client.ini` generation when missing.
+- Non-blocking login-gateway check before launch that probes `connects.ini`/`connect.ini` and blocks launching if all gateways are unreachable or down for maintenance.
 - All 10 built-in themes: 7 Official skins (2014–2021) with Sprite Set A & B assets and pre-cropped 2x thumbnails, plus Celestial Aether (Midnight, OLED, Light) synced with the news panel.
 - Native news reader fetching articles via `plus.get_news_detail` (`appid: 2007`) with direct links to posts on X-Legend's site.
 - Built-in GitHub Releases updater (`Notify on launch`, `Auto-download & prompt to restart`, or `Manual only`) with SHA-256 verification against `SHA256SUMS.txt` and atomic swapping of both binaries.

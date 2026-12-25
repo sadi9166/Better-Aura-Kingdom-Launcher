@@ -79,6 +79,50 @@ enum Cmd {
         /// Check/update and validate profile without spawning game.bin
         #[arg(long)]
         dry_run: bool,
+        /// Seconds to hold the cross-process launch lock (0 = auto-detect game window + 9s buffer)
+        #[arg(long, default_value_t = 0)]
+        hold_secs: u64,
+    },
+    /// Hidden CLI helper: update once, then launch multiple profiles sequentially
+    #[command(hide = true)]
+    LaunchGroup {
+        /// Comma-separated account profile names (e.g. "Main,Alt1,Alt2")
+        #[arg(long)]
+        profiles: String,
+        /// Seconds to hold launch lock between clients (0 = auto-detect game window + 9s buffer)
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
+        /// Patch host
+        #[arg(long, default_value = net::DEFAULT_HOST)]
+        host: String,
+        /// Use a saved patch folder instead of the server (testing)
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Pause for Enter on error (used by Desktop shortcuts so errors remain visible)
+        #[arg(long)]
+        pause_on_error: bool,
+        /// Pause for Enter after launching all clients
+        #[arg(long)]
+        keep_open: bool,
+        /// Check/update and validate profiles without spawning game.bin
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Hidden CLI helper: create a Desktop shortcut that runs `launch-group`
+    #[command(hide = true)]
+    ShortcutGroup {
+        /// Comma-separated account profile names (e.g. "Main,Alt1,Alt2")
+        #[arg(long)]
+        profiles: String,
+        /// Shortcut label ("Aura Kingdom (<name>).lnk")
+        #[arg(long)]
+        name: String,
+        /// Seconds to hold launch lock between clients (0 = auto-detect game window + 9s buffer)
+        #[arg(long, default_value_t = 0)]
+        delay: u64,
+        /// Close the console automatically after all clients are launched
+        #[arg(long)]
+        auto_close: bool,
     },
 }
 
@@ -93,7 +137,11 @@ fn print(e: Event) {
 
 fn main() {
     let cli = Cli::parse();
-    let pause_on_error = matches!(cli.cmd, Cmd::Launch { pause_on_error: true, .. });
+    let pause_on_error = matches!(
+        cli.cmd,
+        Cmd::Launch { pause_on_error: true, .. }
+            | Cmd::LaunchGroup { pause_on_error: true, .. }
+    );
     if let Err(e) = run(cli) {
         eprintln!("\nERROR: {e:#}");
         if pause_on_error {
@@ -220,7 +268,7 @@ fn run(cli: Cli) -> Result<()> {
                 out.reclaimed_bytes as f64 / 1_048_576.0
             );
         }
-        Cmd::Launch { profile, host, from, keep_open, dry_run, .. } => {
+        Cmd::Launch { profile, host, from, keep_open, dry_run, hold_secs, .. } => {
             let game = akos_core::resolve_game_dir(cli.game.as_deref(), &state)
                 .map_err(|e| anyhow::anyhow!(e))?;
             if let Some(ref name) = profile {
@@ -229,38 +277,7 @@ fn run(cli: Cli) -> Result<()> {
                     anyhow::bail!("Account profile '{name}' not found.");
                 }
             }
-            let cfg = update::Config {
-                game: game.clone(),
-                state: state.clone(),
-                threads: if cli.threads == 0 { 6 } else { cli.threads },
-                check_running: true,
-            };
-            let src: Box<dyn net::Source> = match from {
-                Some(d) => Box::new(net::DirSource(d)),
-                None => Box::new(net::Http::new(&host)),
-            };
-            if update::pending(&cfg) {
-                println!("== Recovering interrupted update...");
-                update::recover(&cfg)?;
-            }
-            let plan = update::plan(&cfg, src.as_ref(), &update::load_repair(&cfg.state), &print)?;
-            if !plan.items.is_empty() || !plan.deletions_list.is_empty() {
-                println!(
-                    "Updating {} file(s), {} deletion(s)...",
-                    plan.items.len(),
-                    plan.deletions_list.len()
-                );
-                let out = update::apply(&cfg, src.as_ref(), &plan, &print)?;
-                if !out.failed.is_empty() {
-                    anyhow::bail!(
-                        "{} file(s) could not be downloaded; refusing to launch outdated client",
-                        out.failed.len()
-                    );
-                }
-                update::save_repair(&cfg.state, &[])?;
-            } else {
-                println!("Client is up to date (version {}).", plan.version);
-            }
+            ensure_updated(&game, &state, cli.threads, &host, from.as_deref())?;
             if let Some(ref name) = profile {
                 let loc = accounts::read_client_locate(&game);
                 let _lock = LaunchLock::acquire();
@@ -270,7 +287,7 @@ fn run(cli: Cli) -> Result<()> {
                     println!("Dry run: skipping game.bin launch.");
                     return Ok(());
                 }
-                Command::new(game.join("game.bin"))
+                let mut child = Command::new(game.join("game.bin"))
                     .arg("EasyFun")
                     .current_dir(&game)
                     .stdout(Stdio::null())
@@ -278,9 +295,7 @@ fn run(cli: Cli) -> Result<()> {
                     .spawn()
                     .context("Could not start game.bin")?;
                 println!("Launched game.bin.");
-                // Hold the cross-process lock briefly so rapid multi-shortcut launches
-                // do not overwrite res\Account.ini before this game.bin reads it.
-                std::thread::sleep(std::time::Duration::from_millis(3500));
+                wait_for_game_init(&mut child, hold_secs);
             } else {
                 if dry_run {
                     println!("Dry run: skipping game.bin launch.");
@@ -301,8 +316,249 @@ fn run(cli: Cli) -> Result<()> {
                 let _ = std::io::stdin().read_line(&mut buf);
             }
         }
+        Cmd::LaunchGroup { profiles, delay, host, from, keep_open, dry_run, .. } => {
+            let names = parse_profile_list(&profiles)?;
+            let game = akos_core::resolve_game_dir(cli.game.as_deref(), &state)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let existing = accounts::list(&state, &game)?;
+            for name in &names {
+                if !existing.iter().any(|p| p.name.eq_ignore_ascii_case(name)) {
+                    anyhow::bail!("Account profile '{name}' not found.");
+                }
+            }
+            ensure_updated(&game, &state, cli.threads, &host, from.as_deref())?;
+            if dry_run {
+                println!("Dry run: validated {} profile(s): {}", names.len(), names.join(", "));
+                return Ok(());
+            }
+            for (idx, name) in names.iter().enumerate() {
+                let loc = accounts::read_client_locate(&game);
+                let _lock = LaunchLock::acquire();
+                accounts::select(&state, &game, name, loc.as_deref())?;
+                println!("[{}/{}] Account profile switched to \"{name}\".", idx + 1, names.len());
+                let mut child = Command::new(game.join("game.bin"))
+                    .arg("EasyFun")
+                    .current_dir(&game)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .with_context(|| format!("Could not start game.bin for profile '{name}'"))?;
+                println!("[{}/{}] Launched game.bin.", idx + 1, names.len());
+                wait_for_game_init(&mut child, delay);
+            }
+            if keep_open {
+                println!("\nPress Enter to close...");
+                let mut buf = String::new();
+                let _ = std::io::stdin().read_line(&mut buf);
+            }
+        }
+        Cmd::ShortcutGroup { profiles, name, delay, auto_close } => {
+            let names = parse_profile_list(&profiles)?;
+            let clean_name = accounts::validate_name(&name)?;
+            let game = akos_core::resolve_game_dir(cli.game.as_deref(), &state)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let existing = accounts::list(&state, &game)?;
+            for n in &names {
+                if !existing.iter().any(|p| p.name.eq_ignore_ascii_case(n)) {
+                    anyhow::bail!("Account profile '{n}' not found.");
+                }
+            }
+            let joined = names.join(",");
+            let lnk = create_group_shortcut(&game, &clean_name, &joined, delay, auto_close)?;
+            println!("Shortcut created: {lnk}");
+        }
     }
     Ok(())
+}
+
+fn ensure_updated(
+    game: &PathBuf,
+    state: &PathBuf,
+    threads: usize,
+    host: &str,
+    from: Option<&std::path::Path>,
+) -> Result<()> {
+    let cfg = update::Config {
+        game: game.clone(),
+        state: state.clone(),
+        threads: if threads == 0 { 6 } else { threads },
+        check_running: true,
+    };
+    let src: Box<dyn net::Source> = match from {
+        Some(d) => Box::new(net::DirSource(d.to_path_buf())),
+        None => Box::new(net::Http::new(host)),
+    };
+    if update::pending(&cfg) {
+        println!("== Recovering interrupted update...");
+        update::recover(&cfg)?;
+    }
+    let plan = update::plan(&cfg, src.as_ref(), &update::load_repair(&cfg.state), &print)?;
+    if !plan.items.is_empty() || !plan.deletions_list.is_empty() {
+        println!(
+            "Updating {} file(s), {} deletion(s)...",
+            plan.items.len(),
+            plan.deletions_list.len()
+        );
+        let out = update::apply(&cfg, src.as_ref(), &plan, &print)?;
+        if !out.failed.is_empty() {
+            anyhow::bail!(
+                "{} file(s) could not be downloaded; refusing to launch outdated client",
+                out.failed.len()
+            );
+        }
+        update::save_repair(&cfg.state, &[])?;
+    } else {
+        println!("Client is up to date (version {}).", plan.version);
+    }
+    Ok(())
+}
+
+fn parse_profile_list(raw: &str) -> Result<Vec<String>> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if list.is_empty() {
+        anyhow::bail!("--profiles must contain at least one profile name.");
+    }
+    Ok(list)
+}
+
+#[cfg(windows)]
+fn has_visible_window(target_pid: u32) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(*mut core::ffi::c_void, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, lpdw_process_id: *mut u32)
+            -> u32;
+        fn IsWindowVisible(hwnd: *mut core::ffi::c_void) -> i32;
+    }
+
+    struct SearchState {
+        pid: u32,
+        found: bool,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: *mut core::ffi::c_void, l_param: isize) -> i32 {
+        let state = &mut *(l_param as *mut SearchState);
+        let mut win_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == state.pid && IsWindowVisible(hwnd) != 0 {
+            state.found = true;
+            return 0; // stop enumerating
+        }
+        1
+    }
+
+    let mut state = SearchState {
+        pid: target_pid,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(enum_cb, &mut state as *mut SearchState as isize);
+    }
+    state.found
+}
+
+fn wait_for_game_init(child: &mut std::process::Child, hold_secs: u64) {
+    if hold_secs > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(hold_secs));
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        let start = std::time::Instant::now();
+        let max_wait = std::time::Duration::from_secs(15);
+        while start.elapsed() < max_wait {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            if has_visible_window(pid) {
+                println!("game.bin window detected; waiting 9s for intro + account load...");
+                std::thread::sleep(std::time::Duration::from_secs(9));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        println!("Timed out waiting for game.bin window; releasing launch lock.");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        std::thread::sleep(std::time::Duration::from_millis(3500));
+    }
+}
+
+#[cfg(windows)]
+fn create_group_shortcut(
+    game_dir: &std::path::Path,
+    name: &str,
+    profiles_csv: &str,
+    delay: u64,
+    auto_close: bool,
+) -> Result<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe_path = std::env::current_exe().context("Cannot determine akos.exe path.")?;
+    let exe_dir = exe_path
+        .parent()
+        .context("Cannot determine akos.exe directory.")?;
+    let icon_path = format!("{},0", game_dir.join("game.bin").display());
+    let mut args = format!("launch-group --profiles \"{profiles_csv}\"");
+    if delay > 0 {
+        args.push_str(&format!(" --delay {delay}"));
+    }
+    if !auto_close {
+        args.push_str(" --keep-open");
+    }
+    args.push_str(" --pause-on-error");
+
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$desk = [Environment]::GetFolderPath('Desktop')
+$lnkPath = Join-Path $desk ("Aura Kingdom (" + $env:AKOS_LNK_NAME + ").lnk")
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut($lnkPath)
+$sc.TargetPath = $env:AKOS_LNK_TARGET
+$sc.Arguments = $env:AKOS_LNK_ARGS
+$sc.WorkingDirectory = $env:AKOS_LNK_WORKDIR
+$sc.IconLocation = $env:AKOS_LNK_ICON
+$sc.Description = "Launch Aura Kingdom Group (" + $env:AKOS_LNK_NAME + ")"
+$sc.Save()
+Write-Output $lnkPath
+"#;
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .env("AKOS_LNK_NAME", name)
+        .env("AKOS_LNK_TARGET", &exe_path)
+        .env("AKOS_LNK_ARGS", &args)
+        .env("AKOS_LNK_WORKDIR", exe_dir)
+        .env("AKOS_LNK_ICON", &icon_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Failed to create group shortcut")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!("Failed to create group shortcut: {}", stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(not(windows))]
+fn create_group_shortcut(
+    _game_dir: &std::path::Path,
+    _name: &str,
+    _profiles_csv: &str,
+    _delay: u64,
+    _auto_close: bool,
+) -> Result<String> {
+    anyhow::bail!("Desktop shortcuts are only supported on Windows.")
 }
 
 #[cfg(windows)]
@@ -379,5 +635,14 @@ mod tests {
         let lock = LaunchLock::acquire();
         assert!(lock.is_some());
         drop(lock);
+    }
+
+    #[test]
+    fn parse_profile_list_trims_and_rejects_empty() {
+        assert_eq!(
+            parse_profile_list(" Main , Alt1 ,, Alt2 ").unwrap(),
+            vec!["Main", "Alt1", "Alt2"]
+        );
+        assert!(parse_profile_list(" , , ").is_err());
     }
 }

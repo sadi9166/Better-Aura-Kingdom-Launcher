@@ -109,6 +109,7 @@ pub struct OptionsModalState {
     // Accounts tab
     pub new_profile_name: String,
     pub auto_close_shortcut: bool,
+    pub save_client_ini_with_profile: bool,
     pub rename_target: Option<String>,
     pub rename_input: String,
     pub acct_err: String,
@@ -130,6 +131,7 @@ impl Default for OptionsModalState {
 
             new_profile_name: String::new(),
             auto_close_shortcut: false,
+            save_client_ini_with_profile: false,
             rename_target: None,
             rename_input: String::new(),
             acct_err: String::new(),
@@ -144,7 +146,7 @@ impl Default for OptionsModalState {
 pub struct OptionsActions {
     pub save_ini: Option<HashMap<String, String>>,
     pub close: bool,
-    pub save_account: Option<String>,
+    pub save_account: Option<(String, bool)>,
     pub select_account: Option<String>,
     pub rename_account: Option<(String, String)>,
     pub delete_account: Option<String>,
@@ -967,10 +969,20 @@ fn draw_accounts_tab(
         .stroke(Stroke::new(1.0_f32, mc.btn_border))
         .min_size(vec2(save_w, 30.0));
         if ui.add(save_btn).clicked() {
-            actions.save_account = Some(opt.new_profile_name.clone());
+            actions.save_account = Some((
+                opt.new_profile_name.clone(),
+                opt.save_client_ini_with_profile,
+            ));
         }
     });
     ui.add_space(6.0);
+    draw_square_checkbox(
+        ui,
+        &mut opt.save_client_ini_with_profile,
+        "Save current client.ini (video/audio/language) with profile",
+        mc,
+    );
+    ui.add_space(2.0);
     draw_square_checkbox(
         ui,
         &mut opt.auto_close_shortcut,
@@ -1093,6 +1105,9 @@ fn draw_accounts_tab(
                                     },
                                     if diff { mc.err } else { mc.text_soft },
                                 );
+                            }
+                            if p.has_client_ini {
+                                draw_pill(ui, "INI", mc.btn_fill, mc.line_soft, mc.text_soft);
                             }
                             if p.is_active {
                                 draw_active_pill(ui, "Active", mc);

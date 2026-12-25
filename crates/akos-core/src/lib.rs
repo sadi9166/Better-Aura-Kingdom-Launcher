@@ -12,6 +12,7 @@ pub mod news;
 pub mod package;
 pub mod proc;
 pub mod self_update;
+pub mod server;
 pub mod theme;
 pub mod update;
 pub mod verify;

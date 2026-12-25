@@ -13,8 +13,8 @@ use akos_core::news::NewsCategory;
 use akos_core::self_update::{ReleaseInfo, UpdateCheckResult, UpdateMode, UpdatePrefs};
 use akos_core::theme::{self, SpriteSet};
 use akos_core::{
-    accounts, compact, default_state_dir, ini, net, proc as game_proc, self_update, update,
-    validate_game_dir, verify, Event,
+    accounts, compact, default_state_dir, ini, net, proc as game_proc, self_update, server,
+    update, validate_game_dir, verify, Event,
 };
 use assets::AssetCache;
 use celestial::{CelestialFrameState, CelestialVariant};
@@ -268,6 +268,10 @@ enum UpdaterMsg {
     Downloaded(Result<String, String>),
 }
 
+enum ServerCheckMsg {
+    Done(server::ServerStatus),
+}
+
 struct AkosGuiApp {
     assets: AssetCache,
     active_theme: String,
@@ -279,6 +283,9 @@ struct AkosGuiApp {
     updater: UpdaterUiState,
     upd_tx: Sender<UpdaterMsg>,
     upd_rx: Receiver<UpdaterMsg>,
+    srv_tx: Sender<ServerCheckMsg>,
+    srv_rx: Receiver<ServerCheckMsg>,
+    checking_server: bool,
 
     status: String,
     status_alert: bool,
@@ -321,11 +328,15 @@ impl AkosGuiApp {
 
         let (tx, rx) = mpsc::channel();
         let (upd_tx, upd_rx) = mpsc::channel();
+        let (srv_tx, srv_rx) = mpsc::channel();
         let resolved = resolve_game_dir_with_source();
         let (game_dir, game_dir_source) = match resolved {
             Some((p, src)) => (Some(p), src),
             None => (None, ""),
         };
+        if let Some(ref dir) = game_dir {
+            let _ = ini::ensure_default_client_ini(dir);
+        }
         let mut updater = UpdaterUiState::default();
         updater.prefs = self_update::load_prefs(&default_state_dir());
         let mut options = OptionsModalState::default();
@@ -348,6 +359,9 @@ impl AkosGuiApp {
             updater,
             upd_tx,
             upd_rx,
+            srv_tx,
+            srv_rx,
+            checking_server: false,
 
             status: "Starting…".to_string(),
             status_alert: false,
@@ -815,10 +829,13 @@ impl AkosGuiApp {
         });
     }
 
-    fn start_game(&mut self) {
-        let Some(dir) = &self.game_dir else {
+    fn start_game(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.game_dir.clone() else {
             return;
         };
+        if self.checking_server {
+            return;
+        }
         let active = self.active_profile_name();
         if let Some(name) = &active {
             if self.last_launched_profile.as_deref() == Some(name.as_str())
@@ -831,6 +848,23 @@ impl AkosGuiApp {
                 return;
             }
         }
+        self.checking_server = true;
+        self.status = "Checking game server…".to_string();
+        self.status_alert = false;
+        let tx = self.srv_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let status = server::check_game_server(&dir, Duration::from_millis(2500));
+            let _ = tx.send(ServerCheckMsg::Done(status));
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn launch_game_now(&mut self) {
+        let Some(dir) = &self.game_dir else {
+            return;
+        };
+        let active = self.active_profile_name();
         self.same_profile_armed = false;
         self.launch_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
         self.acct_hint = "Launching… (switching paused 3s)".to_string();
@@ -843,13 +877,32 @@ impl AkosGuiApp {
         {
             Ok(_) => {
                 self.last_launched_profile = active.clone();
+                self.status_alert = false;
                 self.status = match active {
                     Some(n) => format!("Starting the game ({n})…"),
                     None => "Starting the game…".to_string(),
                 };
             }
             Err(e) => {
+                self.status_alert = true;
                 self.status = format!("Could not start the game: {e}");
+            }
+        }
+    }
+
+    fn poll_server_check(&mut self) {
+        while let Ok(ServerCheckMsg::Done(status)) = self.srv_rx.try_recv() {
+            self.checking_server = false;
+            match status {
+                server::ServerStatus::Online { .. } | server::ServerStatus::NoGateways => {
+                    self.launch_game_now();
+                }
+                server::ServerStatus::Offline { total, .. } => {
+                    self.status_alert = true;
+                    self.status = format!(
+                        "Server is down for maintenance or unreachable ({total} gateways failed)."
+                    );
+                }
             }
         }
     }
@@ -946,6 +999,7 @@ impl AkosGuiApp {
         self.options.draft.clear();
         self.options.rename_target = None;
         if let Some(dir) = &self.game_dir {
+            let _ = ini::ensure_default_client_ini(dir);
             self.options.dir_draft = dir.to_string_lossy().into_owned();
             if let Ok(cfg) = ini::read(&dir.join("client.ini")) {
                 self.options.cfg = cfg;
@@ -1131,6 +1185,7 @@ impl AkosGuiApp {
                                 {
                                     self.dir_err = format!("Cannot save game_dir.txt: {e}");
                                 } else {
+                                    let _ = ini::ensure_default_client_ini(&path);
                                     self.game_dir = Some(path);
                                     self.dir_err.clear();
                                     self.refresh_accounts();
@@ -1160,6 +1215,7 @@ impl eframe::App for AkosGuiApp {
         }
         self.poll_worker(ctx);
         self.poll_updater(ctx);
+        self.poll_server_check();
         self.news.poll();
 
         let is_official = theme::find_theme(&self.active_theme)
@@ -1203,7 +1259,7 @@ impl eframe::App for AkosGuiApp {
                 }
                 _ => {
                     visuals.window_fill = Color32::from_rgb(0x0c, 0x13, 0x22);
-                    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 0x32));
+                    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x25, 0x33, 0x4d));
                     visuals.selection.bg_fill = Color32::from_rgb(0x2a, 0x36, 0x4f);
                 }
             }
@@ -1298,7 +1354,7 @@ impl eframe::App for AkosGuiApp {
                 }
             }
             if actions.start {
-                self.start_game();
+                self.start_game(ctx);
             }
             if let Some(name) = actions.select_profile {
                 if let Some(dir) = &self.game_dir {
@@ -1310,6 +1366,9 @@ impl eframe::App for AkosGuiApp {
                     match accounts::select(&default_state_dir(), dir, &name, loc) {
                         Ok(_) => {
                             self.same_profile_armed = false;
+                            if let Ok(cfg) = ini::read(&dir.join("client.ini")) {
+                                self.options.cfg = cfg;
+                            }
                             self.refresh_accounts();
                             self.status = format!("Account switched to \"{name}\".");
                         }
@@ -1389,10 +1448,16 @@ impl AkosGuiApp {
             self.assets.clear_thumbs();
             trim_working_set();
         }
-        if let Some(name) = a.save_account {
+        if let Some((name, save_ini)) = a.save_account {
             if let Some(dir) = &self.game_dir {
                 let loc = (!self.current_locate.is_empty()).then_some(self.current_locate.as_str());
-                match accounts::save_current(&default_state_dir(), dir, &name, loc) {
+                match accounts::save_current_with_options(
+                    &default_state_dir(),
+                    dir,
+                    &name,
+                    loc,
+                    save_ini,
+                ) {
                     Ok(_) => {
                         self.options.new_profile_name.clear();
                         self.options.acct_err.clear();
@@ -1410,6 +1475,9 @@ impl AkosGuiApp {
                     Ok(_) => {
                         self.options.acct_err.clear();
                         self.same_profile_armed = false;
+                        if let Ok(cfg) = ini::read(&dir.join("client.ini")) {
+                            self.options.cfg = cfg;
+                        }
                         self.refresh_accounts();
                     }
                     Err(e) => self.options.acct_err = format!("{e:#}"),
@@ -1476,6 +1544,7 @@ impl AkosGuiApp {
                     } else {
                         let _ = update::save_repair(&state, &[]);
                         let _ = std::fs::remove_dir_all(state.join("staging"));
+                        let _ = ini::ensure_default_client_ini(&path);
                         self.game_dir = Some(path);
                         self.game_dir_source = "saved";
                         self.options.dir_err.clear();

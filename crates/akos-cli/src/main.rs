@@ -1,4 +1,4 @@
-use akos_core::{accounts, compact, default_state_dir, net, update, verify, Event};
+use akos_core::{accounts, compact, default_state_dir, net, tweaks, update, verify, Event};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -82,6 +82,14 @@ enum Cmd {
         /// Seconds to hold the cross-process launch lock (0 = auto-detect game window + 9s buffer)
         #[arg(long, default_value_t = 0)]
         hold_secs: u64,
+        /// One-off named client settings preset override for this launch
+        #[arg(long)]
+        preset: Option<String>,
+    },
+    /// Manage reusable named client.ini settings presets and account assignments
+    Preset {
+        #[command(subcommand)]
+        action: PresetCmd,
     },
     /// Hidden CLI helper: update once, then launch multiple profiles sequentially
     #[command(hide = true)]
@@ -124,6 +132,27 @@ enum Cmd {
         #[arg(long)]
         auto_close: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum PresetCmd {
+    /// List saved client settings presets
+    List,
+    /// Save the game folder's current client.ini as a named preset
+    Save { name: String },
+    /// Apply a named preset to client.ini (overlaying global tweaks)
+    Apply { name: String },
+    /// Assign (or --clear) a named preset for an account profile
+    Assign {
+        profile: String,
+        /// Preset name to assign
+        preset: Option<String>,
+        /// Clear the profile's assigned preset
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Delete a saved named preset
+    Delete { name: String },
 }
 
 fn print(e: Event) {
@@ -268,7 +297,7 @@ fn run(cli: Cli) -> Result<()> {
                 out.reclaimed_bytes as f64 / 1_048_576.0
             );
         }
-        Cmd::Launch { profile, host, from, keep_open, dry_run, hold_secs, .. } => {
+        Cmd::Launch { profile, host, from, keep_open, dry_run, hold_secs, preset, .. } => {
             let game = akos_core::resolve_game_dir(cli.game.as_deref(), &state)
                 .map_err(|e| anyhow::anyhow!(e))?;
             if let Some(ref name) = profile {
@@ -277,12 +306,29 @@ fn run(cli: Cli) -> Result<()> {
                     anyhow::bail!("Account profile '{name}' not found.");
                 }
             }
+            if let Some(ref p) = preset {
+                let presets = accounts::list_presets(&state)?;
+                if !presets.iter().any(|x| x.eq_ignore_ascii_case(p)) {
+                    anyhow::bail!("Settings preset '{p}' not found.");
+                }
+            }
             ensure_updated(&game, &state, cli.threads, &host, from.as_deref())?;
             if let Some(ref name) = profile {
                 let loc = accounts::read_client_locate(&game);
                 let _lock = LaunchLock::acquire();
-                accounts::select(&state, &game, name, loc.as_deref())?;
-                println!("Account profile switched to \"{name}\".");
+                let info = accounts::select_with_preset_override(
+                    &state,
+                    &game,
+                    name,
+                    loc.as_deref(),
+                    preset.as_deref(),
+                )?;
+                tweaks::enforce_readonly_logs_if_enabled(&state, &game);
+                if let Some(p) = preset.as_deref().or(info.assigned_preset.as_deref()) {
+                    println!("Account profile switched to \"{name}\" (preset: \"{p}\").");
+                } else {
+                    println!("Account profile switched to \"{name}\".");
+                }
                 if dry_run {
                     println!("Dry run: skipping game.bin launch.");
                     return Ok(());
@@ -297,6 +343,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("Launched game.bin.");
                 wait_for_game_init(&mut child, hold_secs);
             } else {
+                if let Some(ref p) = preset {
+                    accounts::apply_preset(&state, &game, p)?;
+                    println!("Applied settings preset \"{p}\".");
+                }
+                tweaks::enforce_readonly_logs_if_enabled(&state, &game);
                 if dry_run {
                     println!("Dry run: skipping game.bin launch.");
                     return Ok(());
@@ -316,6 +367,43 @@ fn run(cli: Cli) -> Result<()> {
                 let _ = std::io::stdin().read_line(&mut buf);
             }
         }
+        Cmd::Preset { action } => match action {
+            PresetCmd::List => {
+                let presets = accounts::list_presets(&state)?;
+                if presets.is_empty() {
+                    println!("No saved client settings presets.");
+                } else {
+                    for p in presets {
+                        println!("{p}");
+                    }
+                }
+            }
+            PresetCmd::Save { name } => {
+                let game = akos_core::resolve_game_dir(cli.game.as_deref(), &state)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                let saved = accounts::save_preset_from_current(&state, &game, &name)?;
+                println!("Saved client settings preset \"{saved}\".");
+            }
+            PresetCmd::Apply { name } => {
+                let game = akos_core::resolve_game_dir(cli.game.as_deref(), &state)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                accounts::apply_preset(&state, &game, &name)?;
+                println!("Applied client settings preset \"{name}\" (with global tweaks).");
+            }
+            PresetCmd::Assign { profile, preset, clear } => {
+                if clear || preset.is_none() {
+                    accounts::assign_preset(&state, &profile, None)?;
+                    println!("Cleared assigned preset for \"{profile}\".");
+                } else if let Some(p) = preset {
+                    accounts::assign_preset(&state, &profile, Some(&p))?;
+                    println!("Assigned preset \"{p}\" to \"{profile}\".");
+                }
+            }
+            PresetCmd::Delete { name } => {
+                accounts::delete_preset(&state, &name)?;
+                println!("Deleted settings preset \"{name}\".");
+            }
+        },
         Cmd::LaunchGroup { profiles, delay, host, from, keep_open, dry_run, .. } => {
             let names = parse_profile_list(&profiles)?;
             let game = akos_core::resolve_game_dir(cli.game.as_deref(), &state)
@@ -335,6 +423,7 @@ fn run(cli: Cli) -> Result<()> {
                 let loc = accounts::read_client_locate(&game);
                 let _lock = LaunchLock::acquire();
                 accounts::select(&state, &game, name, loc.as_deref())?;
+                tweaks::enforce_readonly_logs_if_enabled(&state, &game);
                 println!("[{}/{}] Account profile switched to \"{name}\".", idx + 1, names.len());
                 let mut child = Command::new(game.join("game.bin"))
                     .arg("EasyFun")

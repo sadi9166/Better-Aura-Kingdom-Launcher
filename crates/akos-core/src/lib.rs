@@ -14,6 +14,7 @@ pub mod proc;
 pub mod self_update;
 pub mod server;
 pub mod theme;
+pub mod tweaks;
 pub mod update;
 pub mod verify;
 

@@ -193,6 +193,120 @@ pub fn save(path: &Path, changes: &HashMap<String, String>) -> Result<usize, Str
     Ok(n)
 }
 
+pub fn has_tweaks_backup(game_dir: &Path) -> bool {
+    game_dir.join("client.ini.tweaks.bak").is_file()
+}
+
+pub fn restore_tweaks_backup(game_dir: &Path) -> Result<(), String> {
+    let bak = game_dir.join("client.ini.tweaks.bak");
+    if !bak.is_file() {
+        return Err("No tweaks backup (client.ini.tweaks.bak) found.".into());
+    }
+    let tmp = game_dir.join("client.ini.tmp");
+    let dst = game_dir.join("client.ini");
+    std::fs::copy(&bak, &tmp).map_err(|e| format!("cannot read backup: {e}"))?;
+    std::fs::rename(&tmp, &dst).map_err(|e| format!("cannot restore client.ini: {e}"))?;
+    Ok(())
+}
+
+/// Section-aware Big5-safe upsert for `client.ini`.
+/// Creates a one-time `client.ini.tweaks.bak` if it does not already exist.
+/// Existing keys are updated in-place; missing keys are inserted at the end of their section
+/// (or the section is appended at EOF if absent).
+pub fn upsert_in_sections(path: &Path, entries: &[(&str, &str, &str)]) -> Result<usize, String> {
+    for &(_sec, k, v) in entries {
+        if !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+            return Err(format!("bad setting name {k}"));
+        }
+        if !v
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-&:".contains(&c))
+        {
+            return Err(format!("bad value for {k}"));
+        }
+    }
+    let bak = path.with_file_name("client.ini.tweaks.bak");
+    if !bak.is_file() && path.is_file() {
+        std::fs::copy(path, &bak)
+            .map_err(|e| format!("cannot create client.ini.tweaks.bak: {e}"))?;
+    }
+    let raw = std::fs::read(path).map_err(|e| format!("cannot read client.ini: {e}"))?;
+    let text = to_text(&raw);
+
+    let mut found: Vec<bool> = vec![false; entries.len()];
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let ending = &line[body.len()..];
+        let mut replaced = false;
+        if let Some((k, _)) = split(body) {
+            for (i, &(_sec, ek, ev)) in entries.iter().enumerate() {
+                if k == ek {
+                    let lead = &body[..body.len() - body.trim_start().len()];
+                    lines.push(format!("{lead}{ek}={ev}{ending}"));
+                    found[i] = true;
+                    replaced = true;
+                    break;
+                }
+            }
+        }
+        if !replaced {
+            lines.push(line.to_string());
+        }
+    }
+
+    // Collect missing entries grouped by target section.
+    let mut missing: Vec<(&str, &str, &str)> = Vec::new();
+    for (i, &e) in entries.iter().enumerate() {
+        if !found[i] {
+            missing.push(e);
+        }
+    }
+
+    let mut updated = found.iter().filter(|&&b| b).count();
+    for (sec, k, v) in missing {
+        let mut in_target = false;
+        let mut insert_at: Option<usize> = None;
+        for (idx, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                if in_target {
+                    insert_at = Some(idx);
+                    break;
+                }
+                let name = t[1..t.len() - 1].trim();
+                if name.eq_ignore_ascii_case(sec) {
+                    in_target = true;
+                }
+            }
+        }
+        if let Some(pos) = insert_at {
+            lines.insert(pos, format!("{k}={v}\r\n"));
+        } else if in_target {
+            if let Some(last) = lines.last_mut() {
+                if !last.ends_with('\n') {
+                    last.push_str("\r\n");
+                }
+            }
+            lines.push(format!("{k}={v}\r\n"));
+        } else {
+            if let Some(last) = lines.last_mut() {
+                if !last.ends_with('\n') {
+                    last.push_str("\r\n");
+                }
+            }
+            lines.push(format!("\r\n[{sec}]\r\n{k}={v}\r\n"));
+        }
+        updated += 1;
+    }
+
+    let out = lines.concat();
+    let tmp = path.with_extension("ini.tmp");
+    std::fs::write(&tmp, to_bytes(&out)).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
 /// Official default `client.ini` matching `Launcher.exe` (`FUN_004464f0` + `FUN_00449030`).
 const DEFAULT_CLIENT_INI: &str = "\r\n\r\n[Server]\r\n\
 Partition=1\r\n\
@@ -423,6 +537,46 @@ mod tests {
         fs::write(&path, custom).unwrap();
         assert!(!ensure_default_client_ini(&game).unwrap());
         assert_eq!(fs::read(&path).unwrap(), custom);
+
+        let _ = fs::remove_dir_all(&game);
+    }
+
+    #[test]
+    fn upserts_existing_and_missing_keys_in_sections_preserving_big5() {
+        let game = temp_game("upsert");
+        let path = game.join("client.ini");
+        let orig: &[u8] = b"[Option]\r\n// \xa4\xa4\xa4\xe5\r\nParticlesInstancing=0\r\n[Other]\r\nLocate=US\r\n";
+        fs::write(&path, orig).unwrap();
+
+        let n = upsert_in_sections(
+            &path,
+            &[
+                ("Option", "ParticlesInstancing", "1"),
+                ("Other", "ClearProcessWorking", "0"),
+                ("Option", "NoSceneTexPreLoad", "1"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(n, 3);
+        assert!(has_tweaks_backup(&game));
+        assert_eq!(fs::read(game.join("client.ini.tweaks.bak")).unwrap(), orig);
+
+        let after = fs::read(&path).unwrap();
+        let text = to_text(&after);
+        assert!(text.contains("// \u{a4}\u{a4}\u{a4}\u{e5}\r\n"));
+        let parsed = read(&path).unwrap();
+        assert_eq!(parsed.get("ParticlesInstancing").map(String::as_str), Some("1"));
+        assert_eq!(parsed.get("ClearProcessWorking").map(String::as_str), Some("0"));
+        assert_eq!(parsed.get("NoSceneTexPreLoad").map(String::as_str), Some("1"));
+        assert_eq!(parsed.get("Locate").map(String::as_str), Some("US"));
+
+        // Second upsert must not overwrite the one-time backup.
+        upsert_in_sections(&path, &[("Option", "ParticlesInstancing", "0")]).unwrap();
+        assert_eq!(fs::read(game.join("client.ini.tweaks.bak")).unwrap(), orig);
+
+        // Restoring backup recovers the original bytes verbatim.
+        restore_tweaks_backup(&game).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), orig);
 
         let _ = fs::remove_dir_all(&game);
     }

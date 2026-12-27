@@ -32,7 +32,8 @@ Requires Windows 10 / 11 (x64). Both `akos-launcher.exe` (GUI) and `akos.exe` (C
 - Online-verified Full Scan and patching across `pkg/*.pkg` and loose client files, with atomic staging, backup/rollback, `delfilelist.txt` execution, and stray `.pkg` cleanup.
 - Sequential PKG compaction (`akos compact [--min-waste-mb N] [--apply]`) to reclaim dead space from bloated or empty `.pkg` files.
 - Drive-aware I/O that detects SSD vs. rotational HDD drives and switches to sequential `.pkg` reads on HDDs.
-- Account profile switcher storing raw-byte snapshots in `%LOCALAPPDATA%\AkosLauncher\accounts\` outside the game folder, with optional per-account `client.ini` snapshots and multi-boxing launch guards.
+- Account profile switcher storing raw-byte snapshots in `%LOCALAPPDATA%\AkosLauncher\accounts\` outside the game folder, with reusable named `client.ini` settings presets (`Main Client`, `Sub Client`, etc.) assignable per account and multi-boxing launch guards.
+- Options → Tweaks: built-in zero-DLL stutter and performance tweaks (read-only `error.log`/`UI.log`/`LoadFail.log`, `ClearProcessWorking=0`, `ParticlesInstancing=1`, `Direct3D=1`, `NoSceneTexPreLoad`) saved globally and automatically overlaid on top of any account or preset switch, plus opt-in SHA-256 verified `Better-Aura-Kingdom-Client-Fix` (`version.dll` + `ak-fix.ini`) integration.
 - Options and presets: official Video presets (`Low`, `Med`, `High`, `Max`, `Default`), Audio defaults, language switching (`US`/`FR`/`DE`/`ES`), safe Big5 `client.ini` editing, and automatic default `client.ini` generation when missing.
 - Non-blocking login-gateway check before launch that probes `connects.ini`/`connect.ini` and blocks launching if all gateways are unreachable or down for maintenance.
 - All 10 built-in themes: 7 Official skins (2014–2021) with Sprite Set A & B assets and pre-cropped 2x thumbnails, plus Celestial Aether (Midnight, OLED, Light) synced with the news panel.
@@ -55,6 +56,11 @@ Requires Windows 10 / 11 (x64). Both `akos-launcher.exe` (GUI) and `akos.exe` (C
 
 # Direct-launch shortcut (verifies/updates live first, switches profile, launches game.bin)
 .\akos.exe launch --profile "Main" --keep-open --pause-on-error
+
+# Manage reusable client.ini settings presets (global tweaks are overlaid automatically)
+.\akos.exe preset save "Sub Client"
+.\akos.exe preset assign "Alt1" "Sub Client"
+.\akos.exe launch --profile "Alt1" --preset "Main Client"
 ```
 In Options → Accounts, click Shortcut next to any profile to create a desktop shortcut (`Aura Kingdom (<profile>).lnk`) pointing to `akos.exe launch`. Toggle Auto-close shortcut console after game launches (off by default, passing `--keep-open`). Keep both executables in the same folder.
 

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 const META_FILE: &str = "meta.txt";
 const ACTIVE_FILE: &str = "active.txt";
+const PRESETS_MAP_FILE: &str = "presets.txt";
 const RESERVED: [&str; 3] = ["meta", "active", "account"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +25,16 @@ pub struct ProfileInfo {
     pub is_active: bool,
     /// True if a companion `<profile>.client.ini` snapshot exists alongside this profile.
     pub has_client_ini: bool,
+    /// Optional named client settings preset assigned to this profile (`presets/<name>.client.ini`).
+    pub assigned_preset: Option<String>,
 }
 
 pub fn accounts_dir(state: &Path) -> PathBuf {
     state.join("accounts")
+}
+
+pub fn presets_dir(state: &Path) -> PathBuf {
+    state.join("presets")
 }
 
 /// Validates a profile name for safe flat-file storage on Windows.
@@ -71,6 +78,128 @@ fn meta_path(state: &Path) -> PathBuf {
 
 fn active_path(state: &Path) -> PathBuf {
     accounts_dir(state).join(ACTIVE_FILE)
+}
+
+fn preset_map_path(state: &Path) -> PathBuf {
+    accounts_dir(state).join(PRESETS_MAP_FILE)
+}
+
+fn preset_file_path(state: &Path, name: &str) -> PathBuf {
+    presets_dir(state).join(format!("{name}.client.ini"))
+}
+
+fn read_preset_map(state: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = fs::read_to_string(preset_map_path(state)) else {
+        return BTreeMap::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once('\t')?;
+            let (k, v) = (k.trim(), v.trim());
+            (!k.is_empty() && !v.is_empty()).then(|| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+fn write_preset_map(state: &Path, map: &BTreeMap<String, String>) -> Result<()> {
+    let mut out = String::new();
+    for (k, v) in map {
+        out.push_str(k);
+        out.push('\t');
+        out.push_str(v);
+        out.push('\n');
+    }
+    update::replace(&preset_map_path(state), out.as_bytes())
+}
+
+/// Lists all saved named `client.ini` presets sorted case-insensitively.
+pub fn list_presets(state: &Path) -> Result<Vec<String>> {
+    let dir = presets_dir(state);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.len() > ".client.ini".len()
+            && fname.to_ascii_lowercase().ends_with(".client.ini")
+        {
+            out.push(fname[..fname.len() - ".client.ini".len()].to_string());
+        }
+    }
+    out.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    Ok(out)
+}
+
+/// Snapshots `<game>/client.ini` verbatim into `<state>/presets/<preset_name>.client.ini`.
+pub fn save_preset_from_current(state: &Path, game: &Path, preset_name: &str) -> Result<String> {
+    let clean = validate_name(preset_name)?;
+    let bytes = fs::read(game.join("client.ini"))
+        .map_err(|_| anyhow::anyhow!("client.ini not found in game folder."))?;
+    fs::create_dir_all(presets_dir(state))?;
+    update::replace(&preset_file_path(state, &clean), &bytes)?;
+    Ok(clean)
+}
+
+/// Deletes a named preset and clears any account assignments pointing to it.
+pub fn delete_preset(state: &Path, preset_name: &str) -> Result<()> {
+    let clean = validate_name(preset_name)?;
+    let path = preset_file_path(state, &clean);
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!("Settings preset '{clean}' not found.");
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot delete preset '{clean}'")),
+    }
+    let mut map = read_preset_map(state);
+    let before = map.len();
+    map.retain(|_, v| !v.eq_ignore_ascii_case(&clean));
+    if map.len() != before {
+        write_preset_map(state, &map)?;
+    }
+    Ok(())
+}
+
+/// Applies a named preset verbatim to `<game>/client.ini` and overlays saved global tweaks.
+pub fn apply_preset(state: &Path, game: &Path, preset_name: &str) -> Result<()> {
+    let clean = validate_name(preset_name)?;
+    let path = preset_file_path(state, &clean);
+    let bytes = fs::read(&path)
+        .with_context(|| format!("Settings preset '{clean}' not found"))?;
+    update::replace(&game.join("client.ini"), &bytes)?;
+    let _ = crate::tweaks::apply_global_tweaks(state, game);
+    Ok(())
+}
+
+/// Assigns (or clears with `None`) a named settings preset for an account profile.
+pub fn assign_preset(state: &Path, account_name: &str, preset_name: Option<&str>) -> Result<()> {
+    let clean_acct = validate_name(account_name)?;
+    ensure!(
+        profile_path(state, &clean_acct).is_file(),
+        "Account profile '{clean_acct}' not found."
+    );
+    let mut map = read_preset_map(state);
+    match preset_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            let clean_preset = validate_name(p)?;
+            ensure!(
+                preset_file_path(state, &clean_preset).is_file(),
+                "Settings preset '{clean_preset}' not found."
+            );
+            map.insert(clean_acct, clean_preset);
+        }
+        None => {
+            map.remove(&clean_acct);
+        }
+    }
+    write_preset_map(state, &map)
 }
 
 fn normalize_locate(locate: Option<&str>) -> Option<String> {
@@ -124,6 +253,7 @@ pub fn list(state: &Path, game: &Path) -> Result<Vec<ProfileInfo>> {
         return Ok(Vec::new());
     }
     let meta = read_meta(state);
+    let preset_map = read_preset_map(state);
     let active_hint = read_active_hint(state);
     let current_bytes = fs::read(game.join("res/Account.ini")).ok().filter(|b| !b.is_empty());
 
@@ -157,6 +287,7 @@ pub fn list(state: &Path, game: &Path) -> Result<Vec<ProfileInfo>> {
             last_used_locate: meta.get(&name).cloned(),
             is_active: false,
             has_client_ini: client_ini_profile_path(state, &name).is_file(),
+            assigned_preset: preset_map.get(&name).cloned(),
             name,
         });
     }
@@ -224,6 +355,7 @@ pub fn save_current_with_options(
     Ok(ProfileInfo {
         last_used_locate: meta.get(&clean).cloned().or(loc),
         has_client_ini: include_client_ini,
+        assigned_preset: read_preset_map(state).get(&clean).cloned(),
         name: clean,
         is_active: true,
     })
@@ -231,8 +363,21 @@ pub fn save_current_with_options(
 
 /// Atomically swaps `<state>/accounts/<name>.ini` into `<game>/res/Account.ini` (and syncs
 /// `<game>/res/Account_<lang>.ini` when `locate` is one of `US`/`DE`/`FR`/`ES`).
-/// If a companion `<name>.client.ini` snapshot exists, it is also restored verbatim.
+/// Restores `client.ini` from the assigned named preset or legacy `<name>.client.ini` if present,
+/// then overlays saved global tweaks.
 pub fn select(state: &Path, game: &Path, name: &str, locate: Option<&str>) -> Result<ProfileInfo> {
+    select_with_preset_override(state, game, name, locate, None)
+}
+
+/// Same as [`select`], with an optional one-off `preset_override` applied without changing
+/// the account's saved preset assignment.
+pub fn select_with_preset_override(
+    state: &Path,
+    game: &Path,
+    name: &str,
+    locate: Option<&str>,
+    preset_override: Option<&str>,
+) -> Result<ProfileInfo> {
     let clean = validate_name(name)?;
     let src = profile_path(state, &clean);
     let bytes = fs::read(&src).with_context(|| format!("Account profile '{clean}' not found"))?;
@@ -241,13 +386,35 @@ pub fn select(state: &Path, game: &Path, name: &str, locate: Option<&str>) -> Re
     fs::create_dir_all(&res_dir)?;
     update::replace(&res_dir.join("Account.ini"), &bytes)?;
 
+    let preset_map = read_preset_map(state);
+    let assigned_preset = preset_map.get(&clean).cloned();
     let companion = client_ini_profile_path(state, &clean);
     let has_client_ini = companion.is_file();
-    if has_client_ini {
+
+    if let Some(ov) = preset_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_ov = validate_name(ov)?;
+        let ov_path = preset_file_path(state, &clean_ov);
+        let client_bytes = fs::read(&ov_path)
+            .with_context(|| format!("Settings preset '{clean_ov}' not found"))?;
+        update::replace(&game.join("client.ini"), &client_bytes)?;
+    } else if let Some(ref preset_name) = assigned_preset {
+        let p_path = preset_file_path(state, preset_name);
+        if p_path.is_file() {
+            let client_bytes = fs::read(&p_path)
+                .with_context(|| format!("Settings preset '{preset_name}' could not be read"))?;
+            update::replace(&game.join("client.ini"), &client_bytes)?;
+        } else if has_client_ini {
+            let client_bytes = fs::read(&companion)
+                .with_context(|| format!("client.ini snapshot for '{clean}' could not be read"))?;
+            update::replace(&game.join("client.ini"), &client_bytes)?;
+        }
+    } else if has_client_ini {
         let client_bytes = fs::read(&companion)
             .with_context(|| format!("client.ini snapshot for '{clean}' could not be read"))?;
         update::replace(&game.join("client.ini"), &client_bytes)?;
     }
+
+    let _ = crate::tweaks::apply_global_tweaks(state, game);
 
     let loc = normalize_locate(locate);
     if let Some(ref l) = loc {
@@ -267,6 +434,7 @@ pub fn select(state: &Path, game: &Path, name: &str, locate: Option<&str>) -> Re
     Ok(ProfileInfo {
         last_used_locate: meta.get(&clean).cloned().or(loc),
         has_client_ini,
+        assigned_preset,
         name: clean,
         is_active: true,
     })
@@ -311,6 +479,11 @@ pub fn rename(state: &Path, old_name: &str, new_name: &str) -> Result<()> {
         meta.insert(new.clone(), v);
         write_meta(state, &meta)?;
     }
+    let mut pmap = read_preset_map(state);
+    if let Some(v) = pmap.remove(&old) {
+        pmap.insert(new.clone(), v);
+        write_preset_map(state, &pmap)?;
+    }
     if read_active_hint(state).is_some_and(|h| h.eq_ignore_ascii_case(&old)) {
         write_active_hint(state, &new)?;
     }
@@ -348,6 +521,10 @@ pub fn delete(state: &Path, name: &str) -> Result<()> {
     let mut meta = read_meta(state);
     if meta.remove(&clean).is_some() {
         write_meta(state, &meta)?;
+    }
+    let mut pmap = read_preset_map(state);
+    if pmap.remove(&clean).is_some() {
+        write_preset_map(state, &pmap)?;
     }
     let companion = client_ini_profile_path(state, &clean);
     if companion.is_file() {
@@ -496,6 +673,68 @@ mod tests {
         // Delete cleans up companion .client.ini.
         delete(&state, "Primary").unwrap();
         assert!(!client_ini_profile_path(&state, "Primary").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn named_presets_assign_select_override_and_global_tweaks_overlay() {
+        let root = temp_root("presets");
+        let (game, state) = (root.join("game"), root.join("state"));
+        let res = game.join("res");
+
+        let main_acct = b"[Account]\r\nUser=main\r\n";
+        let alt_acct = b"[Account]\r\nUser=alt1\r\n";
+        let main_cfg = b"[Option]\r\nScreenWidth=2560\r\nScreenHeight=1440\r\nParticlesInstancing=0\r\n[Other]\r\nLocate=US\r\n";
+        let sub_cfg = b"[Option]\r\nScreenWidth=1280\r\nScreenHeight=720\r\nParticlesInstancing=0\r\n[Other]\r\nLocate=US\r\n";
+
+        fs::write(res.join("Account.ini"), main_acct).unwrap();
+        save_current(&state, &game, "Main", Some("US")).unwrap();
+        fs::write(res.join("Account.ini"), alt_acct).unwrap();
+        save_current(&state, &game, "Alt1", Some("US")).unwrap();
+
+        fs::write(game.join("client.ini"), main_cfg).unwrap();
+        save_preset_from_current(&state, &game, "Main Client").unwrap();
+        fs::write(game.join("client.ini"), sub_cfg).unwrap();
+        save_preset_from_current(&state, &game, "Sub Client").unwrap();
+        assert_eq!(list_presets(&state).unwrap(), vec!["Main Client", "Sub Client"]);
+
+        assign_preset(&state, "Main", Some("Main Client")).unwrap();
+        assign_preset(&state, "Alt1", Some("Sub Client")).unwrap();
+
+        // Save global tweaks independently of presets.
+        crate::tweaks::set_global_tweaks_batch(
+            &state,
+            &[
+                ("Other", "ClearProcessWorking", "0"),
+                ("Option", "ParticlesInstancing", "1"),
+            ],
+        )
+        .unwrap();
+
+        // Selecting Alt1 applies Sub Client + overlays global tweaks, without touching token.
+        select(&state, &game, "Alt1", Some("US")).unwrap();
+        assert_eq!(fs::read(res.join("Account.ini")).unwrap(), alt_acct);
+        let parsed = crate::ini::read(&game.join("client.ini")).unwrap();
+        assert_eq!(parsed.get("ScreenWidth").map(String::as_str), Some("1280"));
+        assert_eq!(parsed.get("ClearProcessWorking").map(String::as_str), Some("0"));
+        assert_eq!(parsed.get("ParticlesInstancing").map(String::as_str), Some("1"));
+
+        // One-off override applies Main Client without changing Alt1's saved assignment.
+        select_with_preset_override(&state, &game, "Alt1", Some("US"), Some("Main Client")).unwrap();
+        let parsed_ov = crate::ini::read(&game.join("client.ini")).unwrap();
+        assert_eq!(parsed_ov.get("ScreenWidth").map(String::as_str), Some("2560"));
+        assert_eq!(parsed_ov.get("ClearProcessWorking").map(String::as_str), Some("0"));
+        let listed = list(&state, &game).unwrap();
+        assert_eq!(
+            listed.iter().find(|p| p.name == "Alt1").unwrap().assigned_preset.as_deref(),
+            Some("Sub Client")
+        );
+
+        // Deleting Sub Client clears Alt1's assignment.
+        delete_preset(&state, "Sub Client").unwrap();
+        let listed_after = list(&state, &game).unwrap();
+        assert!(listed_after.iter().find(|p| p.name == "Alt1").unwrap().assigned_preset.is_none());
 
         let _ = fs::remove_dir_all(&root);
     }

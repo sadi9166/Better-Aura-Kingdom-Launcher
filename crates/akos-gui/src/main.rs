@@ -14,7 +14,7 @@ use akos_core::self_update::{ReleaseInfo, UpdateCheckResult, UpdateMode, UpdateP
 use akos_core::theme::{self, SpriteSet};
 use akos_core::{
     accounts, compact, default_state_dir, ini, net, proc as game_proc, self_update, server,
-    update, validate_game_dir, verify, Event,
+    tweaks, update, validate_game_dir, verify, Event,
 };
 use assets::AssetCache;
 use celestial::{CelestialFrameState, CelestialVariant};
@@ -272,6 +272,10 @@ enum ServerCheckMsg {
     Done(server::ServerStatus),
 }
 
+enum ClientFixMsg {
+    InstallDone(Result<String, String>),
+}
+
 struct AkosGuiApp {
     assets: AssetCache,
     active_theme: String,
@@ -285,6 +289,8 @@ struct AkosGuiApp {
     upd_rx: Receiver<UpdaterMsg>,
     srv_tx: Sender<ServerCheckMsg>,
     srv_rx: Receiver<ServerCheckMsg>,
+    cfix_tx: Sender<ClientFixMsg>,
+    cfix_rx: Receiver<ClientFixMsg>,
     checking_server: bool,
 
     status: String,
@@ -329,6 +335,7 @@ impl AkosGuiApp {
         let (tx, rx) = mpsc::channel();
         let (upd_tx, upd_rx) = mpsc::channel();
         let (srv_tx, srv_rx) = mpsc::channel();
+        let (cfix_tx, cfix_rx) = mpsc::channel();
         let resolved = resolve_game_dir_with_source();
         let (game_dir, game_dir_source) = match resolved {
             Some((p, src)) => (Some(p), src),
@@ -361,6 +368,8 @@ impl AkosGuiApp {
             upd_rx,
             srv_tx,
             srv_rx,
+            cfix_tx,
+            cfix_rx,
             checking_server: false,
 
             status: "Starting…".to_string(),
@@ -429,12 +438,13 @@ impl AkosGuiApp {
     }
 
     fn refresh_accounts(&mut self) {
+        let state = default_state_dir();
+        self.options.presets = accounts::list_presets(&state).unwrap_or_default();
         let Some(dir) = &self.game_dir else {
             self.profiles.clear();
             self.current_locate.clear();
             return;
         };
-        let state = default_state_dir();
         self.current_locate = accounts::read_client_locate(dir).unwrap_or_default();
         self.profiles = accounts::list(&state, dir).unwrap_or_default();
     }
@@ -864,6 +874,9 @@ impl AkosGuiApp {
         let Some(dir) = &self.game_dir else {
             return;
         };
+        if self.launcher_prefs.read_only_logs {
+            let _ = tweaks::set_logs_readonly(dir, true);
+        }
         let active = self.active_profile_name();
         self.same_profile_armed = false;
         self.launch_cooldown_until = Some(Instant::now() + Duration::from_secs(3));
@@ -902,6 +915,37 @@ impl AkosGuiApp {
                     self.status = format!(
                         "Server is down for maintenance or unreachable ({total} gateways failed)."
                     );
+                }
+            }
+        }
+    }
+
+    fn refresh_tweaks_state(&mut self) {
+        if let Some(dir) = &self.game_dir {
+            self.options.logs_readonly_actual = tweaks::logs_readonly_active(dir);
+            self.options.has_tweaks_backup = ini::has_tweaks_backup(dir);
+            self.options.client_fix_installed = tweaks::is_client_fix_installed(dir);
+            self.options.ak_fix_cfg = tweaks::load_ak_fix_ini(dir);
+        } else {
+            self.options.logs_readonly_actual = false;
+            self.options.has_tweaks_backup = false;
+            self.options.client_fix_installed = false;
+            self.options.ak_fix_cfg = tweaks::AkFixConfig::default();
+        }
+    }
+
+    fn poll_client_fix(&mut self) {
+        while let Ok(ClientFixMsg::InstallDone(res)) = self.cfix_rx.try_recv() {
+            self.options.client_fix_busy = false;
+            match res {
+                Ok(tag) => {
+                    self.options.client_fix_is_err = false;
+                    self.options.client_fix_status = format!("Installed Client Fix {tag} (SHA-256 verified).");
+                    self.refresh_tweaks_state();
+                }
+                Err(e) => {
+                    self.options.client_fix_is_err = true;
+                    self.options.client_fix_status = e;
                 }
             }
         }
@@ -1006,6 +1050,7 @@ impl AkosGuiApp {
             }
         }
         self.refresh_accounts();
+        self.refresh_tweaks_state();
         self.options.open = true;
     }
 
@@ -1216,6 +1261,7 @@ impl eframe::App for AkosGuiApp {
         self.poll_worker(ctx);
         self.poll_updater(ctx);
         self.poll_server_check();
+        self.poll_client_fix();
         self.news.poll();
 
         let is_official = theme::find_theme(&self.active_theme)
@@ -1445,19 +1491,15 @@ impl AkosGuiApp {
         }
         if a.close {
             self.options.open = false;
+            self.options.confirm_delete_account = None;
+            self.options.confirm_delete_preset = None;
             self.assets.clear_thumbs();
             trim_working_set();
         }
-        if let Some((name, save_ini)) = a.save_account {
+        if let Some(name) = a.save_account {
             if let Some(dir) = &self.game_dir {
                 let loc = (!self.current_locate.is_empty()).then_some(self.current_locate.as_str());
-                match accounts::save_current_with_options(
-                    &default_state_dir(),
-                    dir,
-                    &name,
-                    loc,
-                    save_ini,
-                ) {
+                match accounts::save_current(&default_state_dir(), dir, &name, loc) {
                     Ok(_) => {
                         self.options.new_profile_name.clear();
                         self.options.acct_err.clear();
@@ -1521,6 +1563,61 @@ impl AkosGuiApp {
                 }
             }
         }
+        if let Some(preset_name) = a.save_preset {
+            if let Some(dir) = &self.game_dir {
+                match accounts::save_preset_from_current(&default_state_dir(), dir, &preset_name) {
+                    Ok(saved) => {
+                        self.options.new_preset_name.clear();
+                        self.options.acct_err.clear();
+                        self.options.msg = format!("Saved preset \"{saved}\".");
+                        self.options.msg_is_err = false;
+                        self.refresh_accounts();
+                    }
+                    Err(e) => self.options.acct_err = format!("{e:#}"),
+                }
+            }
+        }
+        if let Some(preset_name) = a.apply_preset {
+            if let Some(dir) = &self.game_dir {
+                match accounts::apply_preset(&default_state_dir(), dir, &preset_name) {
+                    Ok(()) => {
+                        self.options.acct_err.clear();
+                        if let Ok(cfg) = ini::read(&dir.join("client.ini")) {
+                            self.options.cfg = cfg;
+                        }
+                        self.options.msg = format!("Applied preset \"{preset_name}\".");
+                        self.options.msg_is_err = false;
+                        self.refresh_accounts();
+                    }
+                    Err(e) => self.options.acct_err = format!("{e:#}"),
+                }
+            }
+        }
+        if let Some(preset_name) = a.delete_preset {
+            match accounts::delete_preset(&default_state_dir(), &preset_name) {
+                Ok(()) => {
+                    self.options.acct_err.clear();
+                    self.options.msg = format!("Deleted preset \"{preset_name}\".");
+                    self.options.msg_is_err = false;
+                    self.refresh_accounts();
+                }
+                Err(e) => self.options.acct_err = format!("{e:#}"),
+            }
+        }
+        if let Some((acct_name, preset_opt)) = a.assign_account_preset {
+            match accounts::assign_preset(&default_state_dir(), &acct_name, preset_opt.as_deref()) {
+                Ok(()) => {
+                    self.options.acct_err.clear();
+                    self.options.msg = match preset_opt {
+                        Some(p) => format!("Assigned preset \"{p}\" to \"{acct_name}\"."),
+                        None => format!("Cleared preset for \"{acct_name}\"."),
+                    };
+                    self.options.msg_is_err = false;
+                    self.refresh_accounts();
+                }
+                Err(e) => self.options.acct_err = format!("{e:#}"),
+            }
+        }
         if a.browse_game_dir {
             if let Some(picked) = native_pick_folder(Some(&self.options.dir_draft)) {
                 self.options.dir_draft = picked;
@@ -1553,6 +1650,7 @@ impl AkosGuiApp {
                             self.game_dir_source = src;
                         }
                         self.refresh_accounts();
+                        self.refresh_tweaks_state();
                         self.options.msg = "Game directory saved.".to_string();
                         self.options.msg_is_err = false;
                         self.spawn_check(ctx.clone());
@@ -1662,6 +1760,138 @@ impl AkosGuiApp {
         }
         if a.apply_compact {
             self.spawn_compact_apply(ctx.clone());
+        }
+        if let Some(enable) = a.toggle_readonly_logs {
+            self.launcher_prefs.read_only_logs = enable;
+            let _ = prefs::save(&default_state_dir(), &self.launcher_prefs);
+            if let Some(dir) = &self.game_dir {
+                match tweaks::set_logs_readonly(dir, enable) {
+                    Ok(()) => {
+                        self.options.msg = if enable {
+                            "Log files set to read-only (error.log, UI.log, LoadFail.log).".to_string()
+                        } else {
+                            "Log files restored to writable.".to_string()
+                        };
+                        self.options.msg_is_err = false;
+                    }
+                    Err(e) => {
+                        self.options.msg = e;
+                        self.options.msg_is_err = true;
+                    }
+                }
+                self.refresh_tweaks_state();
+            }
+        }
+        if let Some((sec, key, val)) = a.apply_tweak_key {
+            if let Some(dir) = &self.game_dir {
+                let ini_path = dir.join("client.ini");
+                match ini::upsert_in_sections(&ini_path, &[(&sec, &key, &val)]) {
+                    Ok(_) => {
+                        let _ = tweaks::set_global_tweak(&default_state_dir(), &sec, &key, &val);
+                        if let Ok(cfg) = ini::read(&ini_path) {
+                            self.options.cfg = cfg;
+                        }
+                        self.refresh_tweaks_state();
+                        self.options.msg = format!("Saved globally: {key}={val}.");
+                        self.options.msg_is_err = false;
+                    }
+                    Err(e) => {
+                        self.options.msg = e;
+                        self.options.msg_is_err = true;
+                    }
+                }
+            }
+        }
+        if a.apply_recommended_tweaks {
+            if let Some(dir) = &self.game_dir {
+                let ini_path = dir.join("client.ini");
+                let entries = [
+                    ("Other", "ClearProcessWorking", "0"),
+                    ("Option", "ParticlesInstancing", "1"),
+                    ("Option", "Direct3D", "1"),
+                ];
+                match ini::upsert_in_sections(&ini_path, &entries) {
+                    Ok(_) => {
+                        let _ = tweaks::set_global_tweaks_batch(&default_state_dir(), &entries);
+                        if let Ok(cfg) = ini::read(&ini_path) {
+                            self.options.cfg = cfg;
+                        }
+                        self.refresh_tweaks_state();
+                        self.options.msg = "Recommended tweaks applied globally.".to_string();
+                        self.options.msg_is_err = false;
+                    }
+                    Err(e) => {
+                        self.options.msg = e;
+                        self.options.msg_is_err = true;
+                    }
+                }
+            }
+        }
+        if a.restore_tweaks_backup {
+            if let Some(dir) = &self.game_dir {
+                match ini::restore_tweaks_backup(dir) {
+                    Ok(()) => {
+                        if let Ok(cfg) = ini::read(&dir.join("client.ini")) {
+                            self.options.cfg = cfg;
+                        }
+                        self.refresh_tweaks_state();
+                        self.options.msg = "Restored client.ini backup.".to_string();
+                        self.options.msg_is_err = false;
+                    }
+                    Err(e) => {
+                        self.options.msg = e;
+                        self.options.msg_is_err = true;
+                    }
+                }
+            }
+        }
+        if let Some(show) = a.toggle_client_fix_opt_in {
+            self.launcher_prefs.show_client_fix_section = show;
+            let _ = prefs::save(&default_state_dir(), &self.launcher_prefs);
+        }
+        if a.install_client_fix && !self.options.client_fix_busy {
+            if let Some(dir) = self.game_dir.clone() {
+                self.options.client_fix_busy = true;
+                self.options.client_fix_is_err = false;
+                self.options.client_fix_status = "Downloading & verifying Client Fix…".to_string();
+                let tx = self.cfix_tx.clone();
+                let ctx_clone = ctx.clone();
+                std::thread::spawn(move || {
+                    let res = tweaks::install_client_fix(&dir);
+                    let _ = tx.send(ClientFixMsg::InstallDone(res));
+                    ctx_clone.request_repaint();
+                });
+            }
+        }
+        if a.uninstall_client_fix && !self.options.client_fix_busy {
+            if let Some(dir) = &self.game_dir {
+                match tweaks::uninstall_client_fix(dir) {
+                    Ok(()) => {
+                        self.options.client_fix_is_err = false;
+                        self.options.client_fix_status = "Client Fix uninstalled.".to_string();
+                        self.refresh_tweaks_state();
+                    }
+                    Err(e) => {
+                        self.options.client_fix_is_err = true;
+                        self.options.client_fix_status = e;
+                    }
+                }
+            }
+        }
+        if let Some(cfg) = a.save_ak_fix_ini {
+            if let Some(dir) = &self.game_dir {
+                match tweaks::save_ak_fix_ini(dir, &cfg) {
+                    Ok(()) => {
+                        self.options.ak_fix_cfg = cfg;
+                        self.options.client_fix_is_err = false;
+                        self.options.client_fix_status = "Saved ak-fix.ini.".to_string();
+                    }
+                    Err(e) => {
+                        self.options.client_fix_is_err = true;
+                        self.options.client_fix_status = e;
+                    }
+                }
+            }
         }
     }
 }

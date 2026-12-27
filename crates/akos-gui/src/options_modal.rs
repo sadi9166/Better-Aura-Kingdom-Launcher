@@ -9,6 +9,7 @@ use akos_core::accounts::ProfileInfo;
 use akos_core::ini::{self, AUDIO_DEFAULT, LANGUAGES, RESOLUTIONS};
 use akos_core::self_update::{ReleaseInfo, UpdateCheckResult, UpdateMode, UpdatePrefs};
 use akos_core::theme::{self, THEMES};
+use akos_core::tweaks::{self, AkFixConfig};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId,
     Layout, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -26,17 +27,19 @@ pub enum OptTab {
     Language,
     Accounts,
     Game,
+    Tweaks,
     Themes,
     About,
 }
 
 impl OptTab {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Video,
         Self::Audio,
         Self::Language,
         Self::Accounts,
         Self::Game,
+        Self::Tweaks,
         Self::Themes,
         Self::About,
     ];
@@ -48,6 +51,7 @@ impl OptTab {
             Self::Language => "Language",
             Self::Accounts => "Accounts",
             Self::Game => "Game",
+            Self::Tweaks => "Tweaks",
             Self::Themes => "Themes",
             Self::About => "About",
         }
@@ -109,14 +113,26 @@ pub struct OptionsModalState {
     // Accounts tab
     pub new_profile_name: String,
     pub auto_close_shortcut: bool,
-    pub save_client_ini_with_profile: bool,
     pub rename_target: Option<String>,
     pub rename_input: String,
     pub acct_err: String,
+    pub presets: Vec<String>,
+    pub new_preset_name: String,
+    pub confirm_delete_account: Option<String>,
+    pub confirm_delete_preset: Option<String>,
 
     // Game tab
     pub dir_draft: String,
     pub dir_err: String,
+
+    // Tweaks tab
+    pub logs_readonly_actual: bool,
+    pub has_tweaks_backup: bool,
+    pub client_fix_installed: bool,
+    pub client_fix_busy: bool,
+    pub client_fix_status: String,
+    pub client_fix_is_err: bool,
+    pub ak_fix_cfg: AkFixConfig,
 }
 
 impl Default for OptionsModalState {
@@ -131,13 +147,24 @@ impl Default for OptionsModalState {
 
             new_profile_name: String::new(),
             auto_close_shortcut: false,
-            save_client_ini_with_profile: false,
             rename_target: None,
             rename_input: String::new(),
             acct_err: String::new(),
+            presets: Vec::new(),
+            new_preset_name: String::new(),
+            confirm_delete_account: None,
+            confirm_delete_preset: None,
 
             dir_draft: String::new(),
             dir_err: String::new(),
+
+            logs_readonly_actual: false,
+            has_tweaks_backup: false,
+            client_fix_installed: false,
+            client_fix_busy: false,
+            client_fix_status: String::new(),
+            client_fix_is_err: false,
+            ak_fix_cfg: AkFixConfig::default(),
         }
     }
 }
@@ -146,11 +173,15 @@ impl Default for OptionsModalState {
 pub struct OptionsActions {
     pub save_ini: Option<HashMap<String, String>>,
     pub close: bool,
-    pub save_account: Option<(String, bool)>,
+    pub save_account: Option<String>,
     pub select_account: Option<String>,
     pub rename_account: Option<(String, String)>,
     pub delete_account: Option<String>,
     pub create_shortcut: Option<(String, bool)>,
+    pub save_preset: Option<String>,
+    pub apply_preset: Option<String>,
+    pub delete_preset: Option<String>,
+    pub assign_account_preset: Option<(String, Option<String>)>,
     pub browse_game_dir: bool,
     pub open_game_dir: bool,
     pub save_game_dir: Option<String>,
@@ -165,6 +196,14 @@ pub struct OptionsActions {
     pub set_launcher_prefs: Option<LauncherPrefs>,
     pub check_compact: bool,
     pub apply_compact: bool,
+    pub toggle_readonly_logs: Option<bool>,
+    pub apply_tweak_key: Option<(String, String, String)>,
+    pub apply_recommended_tweaks: bool,
+    pub restore_tweaks_backup: bool,
+    pub toggle_client_fix_opt_in: Option<bool>,
+    pub install_client_fix: bool,
+    pub uninstall_client_fix: bool,
+    pub save_ak_fix_ini: Option<AkFixConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -344,8 +383,23 @@ fn combo_row(
     label: &str,
     options: &[(&str, &str)],
 ) {
+    combo_row_with_tooltip(ui, opt, mc, key, label, options, None);
+}
+
+fn combo_row_with_tooltip(
+    ui: &mut Ui,
+    opt: &mut OptionsModalState,
+    mc: &ModalColors,
+    key: &str,
+    label: &str,
+    options: &[(&str, &str)],
+    tooltip: Option<&str>,
+) {
     let row_w = ui.available_width();
-    let (row_r, _) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::hover());
+    let (row_r, row_resp) = ui.allocate_exact_size(vec2(row_w, 30.0), Sense::hover());
+    if let Some(tip) = tooltip {
+        row_resp.on_hover_text(tip);
+    }
     ui.painter().text(
         pos2(row_r.min.x, row_r.center().y),
         Align2::LEFT_CENTER,
@@ -575,6 +629,8 @@ pub fn draw_options_modal(
                     opt.tab = *t;
                     opt.msg.clear();
                     opt.msg_is_err = false;
+                    opt.confirm_delete_account = None;
+                    opt.confirm_delete_preset = None;
                 }
             }
 
@@ -608,10 +664,28 @@ pub fn draw_options_modal(
 
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body_r), |ui| {
                 mc.apply_visuals(ui);
+                let scroll = &mut ui.style_mut().spacing.scroll;
+                *scroll = egui::style::ScrollStyle::solid();
+                scroll.bar_width = 6.0;
+                scroll.bar_inner_margin = 6.0;
+                scroll.bar_outer_margin = 2.0;
+                scroll.floating = false;
+                let handle_idle = if mc.is_light {
+                    Color32::from_rgb(0xb8, 0xc4, 0xd4)
+                } else {
+                    Color32::from_rgb(0x3a, 0x42, 0x52)
+                };
+                let vis = &mut ui.style_mut().visuals;
+                vis.extreme_bg_color = Color32::TRANSPARENT;
+                vis.widgets.inactive.fg_stroke.color = handle_idle;
+                vis.widgets.hovered.fg_stroke.color = mc.accent;
+                vis.widgets.active.fg_stroke.color = mc.accent;
                 egui::ScrollArea::vertical()
                     .id_salt(("opt_body_scroll", opt.tab as usize))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match opt.tab {
+                    .show(ui, |ui| {
+                        mc.apply_visuals(ui);
+                        match opt.tab {
                         OptTab::Video => draw_video_tab(ui, opt, &mc),
                         OptTab::Audio => draw_audio_tab(ui, opt, &mc),
                         OptTab::Language => {
@@ -645,12 +719,24 @@ pub fn draw_options_modal(
                                 &mut actions,
                             );
                         }
+                        OptTab::Tweaks => {
+                            draw_tweaks_tab(
+                                ui,
+                                opt,
+                                &mc,
+                                game_dir.is_some(),
+                                launcher_prefs,
+                                busy,
+                                &mut actions,
+                            );
+                        }
                         OptTab::Themes => {
                             draw_themes_tab(ui, assets, theme_id, &mc, &mut actions);
                         }
                         OptTab::About => {
                             draw_about_tab(ui, &mc, updater, &mut actions);
                         }
+                    }
                     });
             });
 
@@ -817,12 +903,20 @@ fn draw_video_tab(ui: &mut Ui, opt: &mut OptionsModalState, mc: &ModalColors) {
         });
     });
 
-    combo_row(
+    combo_row_with_tooltip(
         ui, opt, mc, "ScreenFrequency", "Refresh rate (Hz)",
         &[("30","30"),("60","60"),("75","75"),("120","120"),("144","144"),("165","165"),("240","240")],
+        Some("Note: game.bin clamps ScreenFrequency in client.ini to 60/70/75 Hz. Refresh rates above 75 Hz require Windowed mode (non-native resolution) or the optional Client Fix DLL (Options → Tweaks → Keep monitor refresh rate)."),
     );
     combo_row(ui, opt, mc, "FXAA", "Anti-aliasing", &[("0","Off"),("1","Low"),("2","High")]);
-    combo_row(ui, opt, mc, "FpsForegroundValue", "FPS limit (game window active)", &[("30","30"),("60","60"),("120","120")]);
+    combo_row(
+        ui,
+        opt,
+        mc,
+        "FpsForegroundValue",
+        "FPS limit (game window active)",
+        &[("30","30"),("60","60"),("120","120"),("144","144"),("165","165"),("240","240")],
+    );
     combo_row(ui, opt, mc, "FpsBackgroundValue", "FPS limit (in background)", &[("10","10"),("15","15"),("30","30"),("60","60")]);
     slider_row(ui, opt, mc, "ViewCharacterRange", "Characters shown (1–40)", 1.0, 40.0, 1.0);
     slider_row(ui, opt, mc, "ViewRange", "Scenery view distance (1–5)", 1.0, 5.0, 1.0);
@@ -898,6 +992,16 @@ fn draw_active_pill(ui: &mut Ui, text: &str, mc: &ModalColors) {
 }
 
 fn draw_square_checkbox(ui: &mut Ui, checked: &mut bool, label: &str, mc: &ModalColors) {
+    draw_square_checkbox_with_tooltip(ui, checked, label, None, mc);
+}
+
+fn draw_square_checkbox_with_tooltip(
+    ui: &mut Ui,
+    checked: &mut bool,
+    label: &str,
+    tooltip: Option<&str>,
+    mc: &ModalColors,
+) {
     ui.horizontal(|ui| {
         let (box_r, resp) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::click());
         let fill = if *checked { mc.accent } else { if mc.is_light { Color32::WHITE } else { mc.tabs_bg } };
@@ -921,7 +1025,12 @@ fn draw_square_checkbox(ui: &mut Ui, checked: &mut bool, label: &str, mc: &Modal
         if resp.hovered() || lbl_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if resp.clicked() || lbl_resp.clicked() {
+        let clicked = resp.clicked() || lbl_resp.clicked();
+        if let Some(tip) = tooltip {
+            resp.on_hover_text(tip);
+            lbl_resp.on_hover_text(tip);
+        }
+        if clicked {
             *checked = !*checked;
         }
     });
@@ -942,7 +1051,7 @@ fn draw_accounts_tab(
         .unwrap_or("Unsaved / Custom");
     ui.label(
         egui::RichText::new(format!(
-            "Current Locate: {}  |  Active: {}",
+            "Current Locale: {}  |  Active: {}",
             if current_locate.is_empty() { "Unknown" } else { current_locate },
             active
         ))
@@ -969,20 +1078,10 @@ fn draw_accounts_tab(
         .stroke(Stroke::new(1.0_f32, mc.btn_border))
         .min_size(vec2(save_w, 30.0));
         if ui.add(save_btn).clicked() {
-            actions.save_account = Some((
-                opt.new_profile_name.clone(),
-                opt.save_client_ini_with_profile,
-            ));
+            actions.save_account = Some(opt.new_profile_name.clone());
         }
     });
     ui.add_space(6.0);
-    draw_square_checkbox(
-        ui,
-        &mut opt.save_client_ini_with_profile,
-        "Save current client.ini (video/audio/language) with profile",
-        mc,
-    );
-    ui.add_space(2.0);
     draw_square_checkbox(
         ui,
         &mut opt.auto_close_shortcut,
@@ -1040,12 +1139,23 @@ fn draw_accounts_tab(
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
+                            let is_confirm_del =
+                                opt.confirm_delete_account.as_deref() == Some(p.name.as_str());
                             let del_btn = egui::Button::new(
-                                egui::RichText::new("Delete").size(11.5).color(del_fg),
+                                egui::RichText::new(if is_confirm_del {
+                                    "Confirm?"
+                                } else {
+                                    "Delete"
+                                })
+                                .size(11.5)
+                                .color(del_fg),
                             )
-                            .fill(del_fill)
-                            .stroke(Stroke::new(1.0_f32, del_border))
-                            .min_size(vec2(58.0, 26.0));
+                            .fill(if is_confirm_del { del_hover } else { del_fill })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_confirm_del { del_fg } else { del_border },
+                            ))
+                            .min_size(vec2(if is_confirm_del { 68.0 } else { 58.0 }, 26.0));
                             let dr = ui.add(del_btn);
                             if dr.hovered() {
                                 ui.painter().rect_stroke(
@@ -1054,10 +1164,15 @@ fn draw_accounts_tab(
                                     Stroke::new(1.0_f32, del_fg),
                                     StrokeKind::Inside,
                                 );
-                                let _ = del_hover;
                             }
                             if dr.clicked() {
-                                actions.delete_account = Some(p.name.clone());
+                                if is_confirm_del {
+                                    opt.confirm_delete_account = None;
+                                    actions.delete_account = Some(p.name.clone());
+                                } else {
+                                    opt.confirm_delete_account = Some(p.name.clone());
+                                    opt.confirm_delete_preset = None;
+                                }
                             }
                             let ren_btn = egui::Button::new(
                                 egui::RichText::new("Rename").size(11.5).color(mc.btn_text),
@@ -1088,6 +1203,55 @@ fn draw_accounts_tab(
                             if ui.add_enabled(!p.is_active, sel_btn).clicked() {
                                 actions.select_account = Some(p.name.clone());
                             }
+                            if !opt.presets.is_empty()
+                                || p.assigned_preset.is_some()
+                                || p.has_client_ini
+                            {
+                                let cur_label = p
+                                    .assigned_preset
+                                    .as_deref()
+                                    .unwrap_or(if p.has_client_ini {
+                                        "Legacy INI"
+                                    } else {
+                                        "None"
+                                    });
+                                egui::ComboBox::from_id_salt(("acct_preset_cb", &p.name))
+                                    .selected_text(
+                                        egui::RichText::new(cur_label).size(11.0).color(mc.text),
+                                    )
+                                    .width(102.0)
+                                    .show_ui(ui, |ui| {
+                                        let none_lbl = if p.has_client_ini {
+                                            "Legacy INI"
+                                        } else {
+                                            "None"
+                                        };
+                                        if ui
+                                            .selectable_label(p.assigned_preset.is_none(), none_lbl)
+                                            .clicked()
+                                            && p.assigned_preset.is_some()
+                                        {
+                                            actions.assign_account_preset =
+                                                Some((p.name.clone(), None));
+                                        }
+                                        for preset_name in &opt.presets {
+                                            let is_sel = p
+                                                .assigned_preset
+                                                .as_deref()
+                                                .is_some_and(|a| {
+                                                    a.eq_ignore_ascii_case(preset_name)
+                                                });
+                                            if ui.selectable_label(is_sel, preset_name).clicked()
+                                                && !is_sel
+                                            {
+                                                actions.assign_account_preset = Some((
+                                                    p.name.clone(),
+                                                    Some(preset_name.clone()),
+                                                ));
+                                            }
+                                        }
+                                    });
+                            }
                             if let Some(loc) = &p.last_used_locate {
                                 let diff = !current_locate.is_empty() && loc != current_locate;
                                 draw_pill(
@@ -1105,9 +1269,6 @@ fn draw_accounts_tab(
                                     },
                                     if diff { mc.err } else { mc.text_soft },
                                 );
-                            }
-                            if p.has_client_ini {
-                                draw_pill(ui, "INI", mc.btn_fill, mc.line_soft, mc.text_soft);
                             }
                             if p.is_active {
                                 draw_active_pill(ui, "Active", mc);
@@ -1133,6 +1294,107 @@ fn draw_accounts_tab(
                     }
                 });
             ui.add_space(6.0);
+        }
+    }
+
+    // Named Client Settings Presets section
+    ui.add_space(10.0);
+    let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+    ui.painter().line_segment(
+        [pos2(sep_r.min.x, sep_r.center().y), pos2(sep_r.max.x, sep_r.center().y)],
+        Stroke::new(1.0_f32, mc.line_soft),
+    );
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new("Client Settings Presets")
+            .font(sb_font(12.5))
+            .color(mc.text),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Save reusable client.ini profiles (e.g. Main Client, Sub Client) and assign them to any account above. Global Tweaks are automatically overlaid on top.",
+        )
+        .size(11.0)
+        .color(mc.muted),
+    );
+    ui.add_space(6.0);
+    let save_w = 122.0;
+    let avail = ui.available_width();
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            vec2((avail - save_w - 8.0).max(160.0), 28.0),
+            egui::TextEdit::singleline(&mut opt.new_preset_name)
+                .vertical_align(Align::Center)
+                .margin(egui::Margin::symmetric(10, 4))
+                .hint_text("Preset name (e.g. Main Client, Sub Client)"),
+        );
+        let save_btn = egui::Button::new(
+            egui::RichText::new("Save Current INI")
+                .size(11.5)
+                .color(mc.btn_text),
+        )
+        .fill(mc.btn_fill)
+        .stroke(Stroke::new(1.0_f32, mc.btn_border))
+        .min_size(vec2(save_w, 28.0));
+        if ui.add(save_btn).clicked() {
+            actions.save_preset = Some(opt.new_preset_name.clone());
+        }
+    });
+    if !opt.presets.is_empty() {
+        ui.add_space(6.0);
+        for preset_name in &opt.presets {
+            egui::Frame::NONE
+                .fill(mc.card)
+                .stroke(Stroke::new(1.0_f32, mc.line_soft))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(preset_name)
+                                .size(11.5)
+                                .color(mc.text_soft),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let is_confirm_del =
+                                opt.confirm_delete_preset.as_deref() == Some(preset_name.as_str());
+                            let del_btn = egui::Button::new(
+                                egui::RichText::new(if is_confirm_del {
+                                    "Confirm?"
+                                } else {
+                                    "Delete"
+                                })
+                                .size(11.0)
+                                .color(mc.err),
+                            )
+                            .fill(mc.btn_fill)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_confirm_del { mc.err } else { mc.btn_border },
+                            ))
+                            .min_size(vec2(if is_confirm_del { 64.0 } else { 54.0 }, 22.0));
+                            if ui.add(del_btn).clicked() {
+                                if is_confirm_del {
+                                    opt.confirm_delete_preset = None;
+                                    actions.delete_preset = Some(preset_name.clone());
+                                } else {
+                                    opt.confirm_delete_preset = Some(preset_name.clone());
+                                    opt.confirm_delete_account = None;
+                                }
+                            }
+                            let app_btn = egui::Button::new(
+                                egui::RichText::new("Apply").size(11.0).color(mc.btn_text),
+                            )
+                            .fill(mc.btn_fill)
+                            .stroke(Stroke::new(1.0_f32, mc.btn_border))
+                            .min_size(vec2(52.0, 22.0));
+                            if ui.add(app_btn).clicked() {
+                                actions.apply_preset = Some(preset_name.clone());
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
         }
     }
 }
@@ -1377,6 +1639,363 @@ fn draw_game_tab(
         ui.add_space(6.0);
         ui.label(egui::RichText::new(notice).size(11.5).color(mc.accent));
     }
+}
+
+fn tweak_combo_row(
+    ui: &mut Ui,
+    mc: &ModalColors,
+    id: &str,
+    label: &str,
+    subtitle: &str,
+    tooltip: &str,
+    current: &str,
+    options: &[(&str, &str)],
+    enabled: bool,
+) -> Option<String> {
+    let mut picked: Option<String> = None;
+    let row_w = ui.available_width();
+    let (row_r, row_resp) = ui.allocate_exact_size(vec2(row_w, 42.0), Sense::hover());
+    row_resp.on_hover_text(tooltip);
+    ui.painter().text(
+        pos2(row_r.min.x, row_r.min.y + 12.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        if enabled { mc.text_soft } else { mc.muted },
+    );
+    ui.painter().text(
+        pos2(row_r.min.x, row_r.min.y + 29.0),
+        Align2::LEFT_CENTER,
+        subtitle,
+        FontId::proportional(10.5),
+        mc.muted,
+    );
+    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(row_r), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let disp = options
+                .iter()
+                .find(|(v, _)| *v == current)
+                .map(|(_, l)| *l)
+                .unwrap_or(if current.is_empty() { "Not set" } else { current });
+            ui.add_enabled_ui(enabled, |ui| {
+                egui::ComboBox::from_id_salt(id)
+                    .selected_text(egui::RichText::new(disp).size(11.5).color(mc.text))
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for (val, text) in options {
+                            if ui.selectable_label(current == *val, *text).clicked() {
+                                picked = Some((*val).to_string());
+                            }
+                        }
+                    });
+            });
+        });
+    });
+    picked
+}
+
+fn draw_tweaks_tab(
+    ui: &mut Ui,
+    opt: &mut OptionsModalState,
+    mc: &ModalColors,
+    has_game_dir: bool,
+    launcher_prefs: &LauncherPrefs,
+    busy: bool,
+    actions: &mut OptionsActions,
+) {
+    ui.label(
+        egui::RichText::new("Built-In Stutter & Performance Tweaks")
+            .font(sb_font(12.5))
+            .color(mc.text),
+    );
+    ui.add_space(2.0);
+    ui.label(
+        egui::RichText::new("Non-invasive fixes with zero DLLs or game.bin modifications. Saved globally and automatically re-applied whenever you switch accounts or settings presets.")
+            .size(11.5)
+            .color(mc.muted),
+    );
+    ui.add_space(8.0);
+
+    // 1. Read-only log micro-stutter toggle
+    let handled_by_dll = opt.client_fix_installed && opt.ak_fix_cfg.block_error_logs;
+    let mut ro = if handled_by_dll {
+        true
+    } else {
+        launcher_prefs.read_only_logs
+    };
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(has_game_dir && !handled_by_dll, |ui| {
+            draw_square_checkbox(
+                ui,
+                &mut ro,
+                "Prevent log micro-stutters (read-only)",
+                mc,
+            );
+        });
+        if handled_by_dll {
+            draw_pill(ui, "Handled by DLL", mc.btn_fill, mc.line_soft, mc.muted);
+        }
+    });
+    if !handled_by_dll && ro != launcher_prefs.read_only_logs {
+        actions.toggle_readonly_logs = Some(ro);
+    }
+    ui.add_space(1.0);
+    ui.label(
+        egui::RichText::new(
+            "Stops (Not Responding) freezes from synchronous error.log, UI.log, and LoadFail.log writes.",
+        )
+        .size(10.5)
+        .color(mc.muted),
+    );
+
+    ui.add_space(10.0);
+    let (sep_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+    ui.painter().line_segment(
+        [pos2(sep_r.min.x, sep_r.center().y), pos2(sep_r.max.x, sep_r.center().y)],
+        Stroke::new(1.0_f32, mc.line_soft),
+    );
+    ui.add_space(8.0);
+
+    // 2. Non-destructive client.ini performance keys
+    let get_cfg = |k: &str| opt.cfg.get(k).map(String::as_str).unwrap_or("");
+    if let Some(v) = tweak_combo_row(
+        ui,
+        mc,
+        "tw_cpw",
+        "Keep map data in RAM after loading",
+        "Stops stutters right after loading into a new map.",
+        "client.ini → [Other] ClearProcessWorking (0 = On, 1 = Off)\nPrevents SetProcessWorkingSetSize(-1, -1) from evicting newly loaded map pages.",
+        get_cfg("ClearProcessWorking"),
+        &[("0", "On (Recommended)"), ("1", "Off (Default)")],
+        has_game_dir,
+    ) {
+        actions.apply_tweak_key = Some(("Other".to_string(), "ClearProcessWorking".to_string(), v));
+    }
+    if let Some(v) = tweak_combo_row(
+        ui,
+        mc,
+        "tw_part",
+        "Optimize skill & particle effects",
+        "Improves FPS in crowded towns and raids by batching particle effects on the GPU.",
+        "client.ini → [Option] ParticlesInstancing (1 = On, 0 = Off)\nEnables hardware particle instancing.",
+        get_cfg("ParticlesInstancing"),
+        &[("1", "On (Recommended)"), ("0", "Off (Default)")],
+        has_game_dir,
+    ) {
+        actions.apply_tweak_key = Some(("Option".to_string(), "ParticlesInstancing".to_string(), v));
+    }
+    if let Some(v) = tweak_combo_row(
+        ui,
+        mc,
+        "tw_d3d",
+        "Graphics mode",
+        "Modern mode avoids Alt-Tab crashes and uses memory more efficiently.",
+        "client.ini → [Option] Direct3D (1 = Direct3D9Ex, 0 = Legacy D3D9)\nAvoids D3DERR_DEVICELOST on Alt-Tab and eliminates D3DPOOL_MANAGED memory duplication.",
+        get_cfg("Direct3D"),
+        &[("1", "Direct3D 9Ex (Recommended)"), ("0", "Legacy Direct3D 9")],
+        has_game_dir,
+    ) {
+        actions.apply_tweak_key = Some(("Option".to_string(), "Direct3D".to_string(), v));
+    }
+    if let Some(v) = tweak_combo_row(
+        ui,
+        mc,
+        "tw_preload",
+        "Faster map loading (stream textures later)",
+        "Speeds up loading screens; textures may briefly pop in as you move around.",
+        "client.ini → [Option] NoSceneTexPreLoad (0 = Off, 1 = On)\nSkips synchronous scene-texture preloading during map transitions.",
+        get_cfg("NoSceneTexPreLoad"),
+        &[("0", "Off (Default)"), ("1", "On (Faster loads, pop-in)")],
+        has_game_dir,
+    ) {
+        actions.apply_tweak_key = Some(("Option".to_string(), "NoSceneTexPreLoad".to_string(), v));
+    }
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let rec_btn = egui::Button::new(
+            egui::RichText::new("Apply Recommended Tweaks")
+                .font(sb_font(11.5))
+                .color(mc.accent_btn_text),
+        )
+        .fill(mc.accent_btn_fill)
+        .stroke(Stroke::new(1.0_f32, mc.accent_btn_border))
+        .min_size(vec2(174.0, 28.0));
+        if ui.add_enabled(has_game_dir, rec_btn).clicked() {
+            actions.apply_recommended_tweaks = true;
+        }
+        let bak_btn = egui::Button::new(
+            egui::RichText::new("Restore Backup")
+                .size(11.5)
+                .color(mc.btn_text),
+        )
+        .fill(mc.btn_fill)
+        .stroke(Stroke::new(1.0_f32, mc.btn_border))
+        .min_size(vec2(116.0, 28.0));
+        if ui
+            .add_enabled(has_game_dir && opt.has_tweaks_backup, bak_btn)
+            .clicked()
+        {
+            actions.restore_tweaks_backup = true;
+        }
+    });
+
+    ui.add_space(12.0);
+    let (sep2_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
+    ui.painter().line_segment(
+        [pos2(sep2_r.min.x, sep2_r.center().y), pos2(sep2_r.max.x, sep2_r.center().y)],
+        Stroke::new(1.0_f32, mc.line_soft),
+    );
+    ui.add_space(10.0);
+
+    // 3. Optional Companion DLL (collapsed unless opted in or installed)
+    let expanded = launcher_prefs.show_client_fix_section || opt.client_fix_installed;
+    let mut opt_in = expanded;
+    ui.horizontal(|ui| {
+        draw_square_checkbox(
+            ui,
+            &mut opt_in,
+            "Enable optional Client Fix DLL (version.dll)",
+            mc,
+        );
+    });
+    if opt_in != expanded && !opt.client_fix_installed {
+        actions.toggle_client_fix_opt_in = Some(opt_in);
+    }
+
+    if !expanded {
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(
+                "Optional open-source proxy DLL for native-Hz borderless fullscreen, Per-Monitor DPI v2, and user-space hooks.",
+            )
+            .size(11.5)
+            .color(mc.muted),
+        );
+        return;
+    }
+
+    ui.add_space(6.0);
+    egui::Frame::NONE
+        .fill(mc.card)
+        .stroke(Stroke::new(1.0_f32, mc.line_soft))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Better-Aura-Kingdom-Client-Fix")
+                        .font(sb_font(12.0))
+                        .color(mc.text),
+                );
+                if opt.client_fix_installed {
+                    draw_active_pill(ui, "Installed", mc);
+                } else {
+                    draw_pill(ui, "Not Installed", mc.btn_fill, mc.line_soft, mc.muted);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let gh_btn = egui::Button::new(
+                        egui::RichText::new("GitHub").size(11.5).color(mc.btn_text),
+                    )
+                    .fill(mc.btn_fill)
+                    .stroke(Stroke::new(1.0_f32, mc.btn_border))
+                    .min_size(vec2(64.0, 26.0));
+                    if ui.add(gh_btn).clicked() {
+                        actions.open_url = Some(tweaks::CLIENT_FIX_REPO_URL.to_string());
+                    }
+                    if opt.client_fix_installed {
+                        let rm_btn = egui::Button::new(
+                            egui::RichText::new("Uninstall").size(11.5).color(mc.btn_text),
+                        )
+                        .fill(mc.btn_fill)
+                        .stroke(Stroke::new(1.0_f32, mc.btn_border))
+                        .min_size(vec2(72.0, 26.0));
+                        if ui
+                            .add_enabled(has_game_dir && !busy && !opt.client_fix_busy, rm_btn)
+                            .clicked()
+                        {
+                            actions.uninstall_client_fix = true;
+                        }
+                    }
+                    let inst_lbl = if opt.client_fix_busy {
+                        "Installing…"
+                    } else if opt.client_fix_installed {
+                        "Update"
+                    } else {
+                        "Install"
+                    };
+                    let inst_btn = egui::Button::new(
+                        egui::RichText::new(inst_lbl)
+                            .font(sb_font(11.5))
+                            .color(mc.accent_btn_text),
+                    )
+                    .fill(mc.accent_btn_fill)
+                    .stroke(Stroke::new(1.0_f32, mc.accent_btn_border))
+                    .min_size(vec2(84.0, 26.0));
+                    if ui
+                        .add_enabled(has_game_dir && !busy && !opt.client_fix_busy, inst_btn)
+                        .on_hover_text(
+                            "Downloads from GitHub Releases and verifies SHA-256 against SHA256SUMS.txt.",
+                        )
+                        .clicked()
+                    {
+                        actions.install_client_fix = true;
+                    }
+                });
+            });
+
+            if !opt.client_fix_status.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(&opt.client_fix_status)
+                        .size(11.5)
+                        .color(if opt.client_fix_is_err { mc.err } else { mc.muted }),
+                );
+            }
+
+            if opt.client_fix_installed {
+                ui.add_space(8.0);
+                let prev = opt.ak_fix_cfg;
+                draw_square_checkbox_with_tooltip(
+                    ui,
+                    &mut opt.ak_fix_cfg.preserve_refresh_rate,
+                    "Keep monitor refresh rate — Stops fullscreen from dropping your monitor to 60 Hz or flickering on launch.",
+                    Some("[AKFix] PreserveRefreshRate\nHooks USER32!ChangeDisplaySettingsA to preserve native monitor Hz."),
+                    mc,
+                );
+                draw_square_checkbox_with_tooltip(
+                    ui,
+                    &mut opt.ak_fix_cfg.block_working_set_trim,
+                    "Stop post-load stutters — Prevents the game from flushing newly loaded map data out of RAM.",
+                    Some("[AKFix] BlockWorkingSetTrim\nHooks KERNEL32!SetProcessWorkingSetSize(-1, -1) trims."),
+                    mc,
+                );
+                draw_square_checkbox_with_tooltip(
+                    ui,
+                    &mut opt.ak_fix_cfg.block_error_logs,
+                    "Block log freezes & stutters — Stops (Not Responding) freezes caused by hidden error log spam.",
+                    Some("[AKFix] BlockErrorLogs\nShort-circuits synchronous CreateFileA/W writes to error.log, UI.log, and LoadFail.log."),
+                    mc,
+                );
+                draw_square_checkbox_with_tooltip(
+                    ui,
+                    &mut opt.ak_fix_cfg.per_monitor_dpi_aware,
+                    "Sharp 1440p / 4K display scaling — Fixes blurry or cut-off fullscreen on scaled screens (UI will look smaller on 4K).",
+                    Some("[AKFix] PerMonitorDpiAware\nEnables Per-Monitor DPI Awareness v2."),
+                    mc,
+                );
+                draw_square_checkbox_with_tooltip(
+                    ui,
+                    &mut opt.ak_fix_cfg.debug_log,
+                    "Diagnostic log — Writes ak-fix.log for troubleshooting (leave off for normal play).",
+                    Some("[AKFix] DebugLog\nLogs installed hooks, blocked calls, and exit summary to ak-fix.log."),
+                    mc,
+                );
+                if opt.ak_fix_cfg != prev {
+                    actions.save_ak_fix_ini = Some(opt.ak_fix_cfg);
+                }
+            }
+        });
 }
 
 fn theme_banner_bg(id: &str) -> Color32 {

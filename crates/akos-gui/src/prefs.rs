@@ -10,6 +10,7 @@ pub struct LauncherPrefs {
     pub compact_before_scan: bool,
     pub read_only_logs: bool,
     pub show_client_fix_section: bool,
+    pub check_client_fix_on_launch: bool,
 }
 
 fn parse_bool(s: &str) -> Option<bool> {
@@ -37,6 +38,7 @@ pub fn load(state_dir: &Path) -> LauncherPrefs {
             "compact_before_scan" => prefs.compact_before_scan = b,
             "read_only_logs" => prefs.read_only_logs = b,
             "show_client_fix_section" => prefs.show_client_fix_section = b,
+            "check_client_fix_on_launch" => prefs.check_client_fix_on_launch = b,
             _ => {}
         }
     }
@@ -46,11 +48,12 @@ pub fn load(state_dir: &Path) -> LauncherPrefs {
 pub fn save(state_dir: &Path, prefs: &LauncherPrefs) -> std::io::Result<()> {
     std::fs::create_dir_all(state_dir)?;
     let body = format!(
-        "auto_update_game={}\ncompact_before_scan={}\nread_only_logs={}\nshow_client_fix_section={}\n",
+        "auto_update_game={}\ncompact_before_scan={}\nread_only_logs={}\nshow_client_fix_section={}\ncheck_client_fix_on_launch={}\n",
         prefs.auto_update_game,
         prefs.compact_before_scan,
         prefs.read_only_logs,
         prefs.show_client_fix_section,
+        prefs.check_client_fix_on_launch,
     );
     let tmp = state_dir.join(format!("{PREFS_FILE}.tmp"));
     let dst = state_dir.join(PREFS_FILE);
@@ -73,6 +76,7 @@ mod tests {
             compact_before_scan: true,
             read_only_logs: true,
             show_client_fix_section: true,
+            check_client_fix_on_launch: true,
         };
         save(&dir, &prefs).unwrap();
         assert_eq!(load(&dir), prefs);

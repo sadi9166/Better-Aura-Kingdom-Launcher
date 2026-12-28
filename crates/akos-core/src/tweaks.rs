@@ -1,7 +1,7 @@
 //! Non-invasive client stutter tweaks and optional `Better-Aura-Kingdom-Client-Fix` integration.
 
 use crate::self_update::{parse_sha256sums, sha256_file};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -19,6 +19,7 @@ const CLIENT_FIX_DLL: &str = "version.dll";
 const CLIENT_FIX_INI: &str = "ak-fix.ini";
 const CLIENT_FIX_LOG: &str = "ak-fix.log";
 const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
+const CLIENT_FIX_STATE_FILE: &str = "client_fix_state.json";
 const GLOBAL_TWEAKS_FILE: &str = "global_tweaks.txt";
 const LAUNCHER_PREFS_FILE: &str = "launcher_prefs.txt";
 
@@ -265,9 +266,108 @@ fn download_to_file(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), S
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientFixState {
+    pub version: Option<String>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientFixCheckResult {
+    pub latest_tag: String,
+    pub installed_version: Option<String>,
+    pub up_to_date: bool,
+}
+
+pub fn load_client_fix_state(state: &Path) -> ClientFixState {
+    let Ok(text) = fs::read_to_string(state.join(CLIENT_FIX_STATE_FILE)) else {
+        return ClientFixState::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_client_fix_state(state: &Path, st: &ClientFixState) -> Result<(), String> {
+    fs::create_dir_all(state).map_err(|e| format!("cannot create state dir: {e}"))?;
+    let json = serde_json::to_string_pretty(st)
+        .map_err(|e| format!("cannot serialize client fix state: {e}"))?;
+    let tmp = state.join(format!("{CLIENT_FIX_STATE_FILE}.tmp"));
+    let dst = state.join(CLIENT_FIX_STATE_FILE);
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("cannot write {CLIENT_FIX_STATE_FILE}: {e}"))?;
+    fs::rename(&tmp, &dst).map_err(|e| format!("cannot save {CLIENT_FIX_STATE_FILE}: {e}"))?;
+    Ok(())
+}
+
+pub fn clear_client_fix_state(state: &Path) {
+    let _ = fs::remove_file(state.join(CLIENT_FIX_STATE_FILE));
+}
+
+/// Checks GitHub Releases for `Better-Aura-Kingdom-Client-Fix` by fetching only
+/// `releases/latest` + `SHA256SUMS.txt` and comparing against the local `version.dll` SHA-256.
+pub fn check_client_fix_update(state: &Path, game_dir: &Path) -> Result<ClientFixCheckResult, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(15))
+        .user_agent("AkosLauncher/2.3")
+        .build();
+
+    let resp = agent
+        .get(CLIENT_FIX_RELEASES_API)
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Failed to check Client Fix releases: {e}"))?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("Failed to read GitHub release response: {e}"))?;
+    let release: GhRelease = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid GitHub release response: {e}"))?;
+
+    let sums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_ASSET))
+        .map(|a| a.browser_download_url.clone())
+        .ok_or_else(|| "Latest Client Fix release is missing SHA256SUMS.txt.".to_string())?;
+    let sums_text = agent
+        .get(&sums_url)
+        .call()
+        .map_err(|e| format!("Failed to download SHA256SUMS.txt: {e}"))?
+        .into_string()
+        .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+    let sums = parse_sha256sums(&sums_text);
+    let expected_dll = sums
+        .get(&CLIENT_FIX_DLL.to_ascii_lowercase())
+        .ok_or_else(|| "SHA256SUMS.txt does not contain a checksum for version.dll.".to_string())?;
+
+    let dll_path = game_dir.join(CLIENT_FIX_DLL);
+    if dll_path.is_file() {
+        let local_hash = sha256_file(&dll_path)
+            .map_err(|e| format!("Failed to hash local version.dll: {e:#}"))?;
+        if local_hash.eq_ignore_ascii_case(expected_dll) {
+            let _ = save_client_fix_state(
+                state,
+                &ClientFixState {
+                    version: Some(release.tag_name.clone()),
+                    sha256: Some(local_hash),
+                },
+            );
+            return Ok(ClientFixCheckResult {
+                latest_tag: release.tag_name.clone(),
+                installed_version: Some(release.tag_name),
+                up_to_date: true,
+            });
+        }
+    }
+
+    Ok(ClientFixCheckResult {
+        latest_tag: release.tag_name,
+        installed_version: load_client_fix_state(state).version,
+        up_to_date: false,
+    })
+}
+
 /// Downloads and SHA-256 verifies the latest `Better-Aura-Kingdom-Client-Fix` release
 /// into `game_dir`. Preserves an existing `ak-fix.ini` on update.
-pub fn install_client_fix(game_dir: &Path) -> Result<String, String> {
+pub fn install_client_fix(state: &Path, game_dir: &Path) -> Result<String, String> {
     if crate::proc::running() {
         return Err("Close the game and official launcher before installing Client Fix.".into());
     }
@@ -330,6 +430,14 @@ pub fn install_client_fix(game_dir: &Path) -> Result<String, String> {
     fs::rename(&dll_tmp, game_dir.join(CLIENT_FIX_DLL))
         .map_err(|e| format!("Failed to install version.dll: {e}"))?;
 
+    let _ = save_client_fix_state(
+        state,
+        &ClientFixState {
+            version: Some(release.tag_name.clone()),
+            sha256: Some(actual_dll),
+        },
+    );
+
     let ini_dst = game_dir.join(CLIENT_FIX_INI);
     if !ini_dst.exists() {
         if let Some(url) = ini_url {
@@ -352,7 +460,7 @@ pub fn install_client_fix(game_dir: &Path) -> Result<String, String> {
 }
 
 /// Removes `version.dll` (and `ak-fix.ini` / `ak-fix.log` if present) from `game_dir`.
-pub fn uninstall_client_fix(game_dir: &Path) -> Result<(), String> {
+pub fn uninstall_client_fix(state: &Path, game_dir: &Path) -> Result<(), String> {
     if crate::proc::running() {
         return Err("Close the game and official launcher before uninstalling Client Fix.".into());
     }
@@ -362,6 +470,7 @@ pub fn uninstall_client_fix(game_dir: &Path) -> Result<(), String> {
             fs::remove_file(&path).map_err(|e| format!("cannot remove {name}: {e}"))?;
         }
     }
+    clear_client_fix_state(state);
     Ok(())
 }
 
@@ -480,6 +589,24 @@ mod tests {
         fs::write(state.join(LAUNCHER_PREFS_FILE), "read_only_logs=true\n").unwrap();
         enforce_readonly_logs_if_enabled(&state, &game);
         assert!(logs_readonly_active(&game));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn client_fix_state_roundtrip() {
+        let root = temp_game("cfix_state");
+        assert_eq!(load_client_fix_state(&root), ClientFixState::default());
+
+        let st = ClientFixState {
+            version: Some("v1.0.0".to_string()),
+            sha256: Some("abc123".to_string()),
+        };
+        save_client_fix_state(&root, &st).unwrap();
+        assert_eq!(load_client_fix_state(&root), st);
+
+        clear_client_fix_state(&root);
+        assert_eq!(load_client_fix_state(&root), ClientFixState::default());
 
         let _ = fs::remove_dir_all(&root);
     }

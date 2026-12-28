@@ -56,6 +56,14 @@ pub fn validate_game_dir(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("Folder does not exist: {}", dir.display()));
     }
+    if let Some(kind) = server::detect_client(dir) {
+        if kind != server::ClientKind::Akos {
+            return Err(format!(
+                "Detected {} client folder. This version currently supports Aura Kingdom Global (AKOS) only.",
+                kind.display_name()
+            ));
+        }
+    }
     let idx_path = dir.join("pkg").join("pkg.idx");
     if !idx_path.exists() && dir.join("pkg.idx").exists() {
         return Err(

@@ -8,6 +8,7 @@ use crate::celestial::{self, CelestialVariant};
 use akos_core::accounts::ProfileInfo;
 use akos_core::ini::{self, AUDIO_DEFAULT, LANGUAGES, RESOLUTIONS};
 use akos_core::self_update::{ReleaseInfo, UpdateCheckResult, UpdateMode, UpdatePrefs};
+use akos_core::server::ClientKind;
 use akos_core::theme::{self, THEMES};
 use akos_core::tweaks::{self, AkFixConfig};
 use eframe::egui::{
@@ -132,6 +133,8 @@ pub struct OptionsModalState {
     pub client_fix_busy: bool,
     pub client_fix_status: String,
     pub client_fix_is_err: bool,
+    pub client_fix_installed_version: Option<String>,
+    pub client_fix_update_available: Option<String>,
     pub ak_fix_cfg: AkFixConfig,
 }
 
@@ -164,6 +167,8 @@ impl Default for OptionsModalState {
             client_fix_busy: false,
             client_fix_status: String::new(),
             client_fix_is_err: false,
+            client_fix_installed_version: None,
+            client_fix_update_available: None,
             ak_fix_cfg: AkFixConfig::default(),
         }
     }
@@ -201,6 +206,8 @@ pub struct OptionsActions {
     pub apply_recommended_tweaks: bool,
     pub restore_tweaks_backup: bool,
     pub toggle_client_fix_opt_in: Option<bool>,
+    pub check_client_fix_update: bool,
+    pub toggle_check_client_fix_on_launch: Option<bool>,
     pub install_client_fix: bool,
     pub uninstall_client_fix: bool,
     pub save_ak_fix_ini: Option<AkFixConfig>,
@@ -526,6 +533,7 @@ pub fn draw_options_modal(
     theme_id: &str,
     game_dir: Option<&str>,
     game_dir_source: &str,
+    detected_client: Option<ClientKind>,
     current_locate: &str,
     profiles: &[ProfileInfo],
     updater: &UpdaterUiState,
@@ -598,8 +606,17 @@ pub fn draw_options_modal(
                 [pos2(tabs_r.min.x, tabs_r.max.y), pos2(tabs_r.max.x, tabs_r.max.y)],
                 Stroke::new(1.0_f32, mc.line_soft),
             );
-            let tw = tabs_r.width() / OptTab::ALL.len() as f32;
-            for (i, t) in OptTab::ALL.iter().enumerate() {
+            let show_tweaks = detected_client == Some(ClientKind::Akos);
+            if opt.tab == OptTab::Tweaks && !show_tweaks {
+                opt.tab = OptTab::Game;
+            }
+            let visible_tabs: Vec<OptTab> = OptTab::ALL
+                .iter()
+                .copied()
+                .filter(|t| *t != OptTab::Tweaks || show_tweaks)
+                .collect();
+            let tw = tabs_r.width() / visible_tabs.len() as f32;
+            for (i, t) in visible_tabs.iter().enumerate() {
                 let tr = Rect::from_min_size(
                     pos2(tabs_r.min.x + i as f32 * tw, tabs_r.min.y),
                     vec2(tw, tabs_r.height()),
@@ -711,6 +728,7 @@ pub fn draw_options_modal(
                                 &mc,
                                 game_dir,
                                 game_dir_source,
+                                detected_client,
                                 renderer_info,
                                 launcher_prefs,
                                 compact_summary,
@@ -1405,6 +1423,7 @@ fn draw_game_tab(
     mc: &ModalColors,
     game_dir: Option<&str>,
     game_dir_source: &str,
+    detected_client: Option<ClientKind>,
     renderer_info: &RendererUiInfo,
     launcher_prefs: &LauncherPrefs,
     compact_summary: &str,
@@ -1425,6 +1444,9 @@ fn draw_game_tab(
                 .color(mc.text),
         );
         draw_active_pill(ui, src_label, mc);
+        if let Some(kind) = detected_client {
+            draw_pill(ui, kind.display_name(), mc.btn_fill, mc.line_soft, mc.text_soft);
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let open_btn = egui::Button::new(
                 egui::RichText::new("Open Folder")
@@ -1889,7 +1911,11 @@ fn draw_tweaks_tab(
                         .color(mc.text),
                 );
                 if opt.client_fix_installed {
-                    draw_active_pill(ui, "Installed", mc);
+                    let pill_lbl = match &opt.client_fix_installed_version {
+                        Some(v) => format!("Installed · {v}"),
+                        None => "Installed".to_string(),
+                    };
+                    draw_active_pill(ui, &pill_lbl, mc);
                 } else {
                     draw_pill(ui, "Not Installed", mc.btn_fill, mc.line_soft, mc.muted);
                 }
@@ -1917,12 +1943,31 @@ fn draw_tweaks_tab(
                             actions.uninstall_client_fix = true;
                         }
                     }
-                    let inst_lbl = if opt.client_fix_busy {
-                        "Installing…"
+                    let (inst_lbl, is_check, tip, btn_w) = if opt.client_fix_busy {
+                        ("Working…".to_string(), false, "Checking GitHub Releases…", 96.0)
                     } else if opt.client_fix_installed {
-                        "Update"
+                        if let Some(ref tag) = opt.client_fix_update_available {
+                            (
+                                format!("Update to {tag}"),
+                                false,
+                                "Downloads from GitHub Releases and verifies SHA-256 against SHA256SUMS.txt.",
+                                124.0,
+                            )
+                        } else {
+                            (
+                                "Check for Updates".to_string(),
+                                true,
+                                "Checks GitHub Releases and compares SHA-256 without redownloading if up to date.",
+                                128.0,
+                            )
+                        }
                     } else {
-                        "Install"
+                        (
+                            "Install".to_string(),
+                            false,
+                            "Downloads from GitHub Releases and verifies SHA-256 against SHA256SUMS.txt.",
+                            84.0,
+                        )
                     };
                     let inst_btn = egui::Button::new(
                         egui::RichText::new(inst_lbl)
@@ -1931,15 +1976,17 @@ fn draw_tweaks_tab(
                     )
                     .fill(mc.accent_btn_fill)
                     .stroke(Stroke::new(1.0_f32, mc.accent_btn_border))
-                    .min_size(vec2(84.0, 26.0));
+                    .min_size(vec2(btn_w, 26.0));
                     if ui
                         .add_enabled(has_game_dir && !busy && !opt.client_fix_busy, inst_btn)
-                        .on_hover_text(
-                            "Downloads from GitHub Releases and verifies SHA-256 against SHA256SUMS.txt.",
-                        )
+                        .on_hover_text(tip)
                         .clicked()
                     {
-                        actions.install_client_fix = true;
+                        if is_check {
+                            actions.check_client_fix_update = true;
+                        } else {
+                            actions.install_client_fix = true;
+                        }
                     }
                 });
             });
@@ -1993,6 +2040,17 @@ fn draw_tweaks_tab(
                 );
                 if opt.ak_fix_cfg != prev {
                     actions.save_ak_fix_ini = Some(opt.ak_fix_cfg);
+                }
+                ui.add_space(6.0);
+                let mut chk_launch = launcher_prefs.check_client_fix_on_launch;
+                draw_square_checkbox(
+                    ui,
+                    &mut chk_launch,
+                    "Check for Client Fix updates on launch",
+                    mc,
+                );
+                if chk_launch != launcher_prefs.check_client_fix_on_launch {
+                    actions.toggle_check_client_fix_on_launch = Some(chk_launch);
                 }
             }
         });

@@ -64,10 +64,14 @@ fn create_account_shortcut(game_dir: &Path, name: &str, auto_close: bool) -> Res
         .ok()
         .and_then(|p| p.parent().map(|p| p.to_path_buf()))
         .ok_or_else(|| "Cannot determine launcher directory.".to_string())?;
-    let cli_path = exe_dir.join("akos.exe");
+    let cli_path = if exe_dir.join("bakl.exe").is_file() {
+        exe_dir.join("bakl.exe")
+    } else {
+        exe_dir.join("akos.exe")
+    };
     if !cli_path.is_file() {
         return Err(
-            "akos.exe must be in the same folder as the launcher to create Desktop shortcuts."
+            "akos.exe (or bakl.exe) must be in the same folder as the launcher to create Desktop shortcuts."
                 .into(),
         );
     }
@@ -273,6 +277,10 @@ enum ServerCheckMsg {
 }
 
 enum ClientFixMsg {
+    CheckDone {
+        manual: bool,
+        res: Result<tweaks::ClientFixCheckResult, String>,
+    },
     InstallDone(Result<String, String>),
 }
 
@@ -281,6 +289,7 @@ struct AkosGuiApp {
     active_theme: String,
     game_dir: Option<PathBuf>,
     game_dir_source: &'static str,
+    detected_client: Option<server::ClientKind>,
     dir_input: String,
     dir_err: String,
     options: OptionsModalState,
@@ -341,8 +350,11 @@ impl AkosGuiApp {
             Some((p, src)) => (Some(p), src),
             None => (None, ""),
         };
-        if let Some(ref dir) = game_dir {
-            let _ = ini::ensure_default_client_ini(dir);
+        let detected_client = game_dir.as_deref().and_then(server::detect_client);
+        if detected_client == Some(server::ClientKind::Akos) {
+            if let Some(ref dir) = game_dir {
+                let _ = ini::ensure_default_client_ini(dir);
+            }
         }
         let mut updater = UpdaterUiState::default();
         updater.prefs = self_update::load_prefs(&default_state_dir());
@@ -357,6 +369,7 @@ impl AkosGuiApp {
             active_theme,
             game_dir: game_dir.clone(),
             game_dir_source,
+            detected_client,
             dir_input: game_dir
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
@@ -417,7 +430,24 @@ impl AkosGuiApp {
 
         if game_dir.is_some() {
             app.refresh_accounts();
+            app.refresh_tweaks_state();
             app.spawn_check(cc.egui_ctx.clone());
+            if app.launcher_prefs.check_client_fix_on_launch
+                && app.detected_client == Some(server::ClientKind::Akos)
+            {
+                if let Some(dir) = app.game_dir.clone() {
+                    if tweaks::is_client_fix_installed(&dir) {
+                        let tx = app.cfix_tx.clone();
+                        let state = default_state_dir();
+                        let ctx_clone = cc.egui_ctx.clone();
+                        std::thread::spawn(move || {
+                            let res = tweaks::check_client_fix_update(&state, &dir);
+                            let _ = tx.send(ClientFixMsg::CheckDone { manual: false, res });
+                            ctx_clone.request_repaint();
+                        });
+                    }
+                }
+            }
         } else {
             app.status = "Select your Official Aura Kingdom Client folder to continue.".to_string();
         }
@@ -925,28 +955,67 @@ impl AkosGuiApp {
             self.options.logs_readonly_actual = tweaks::logs_readonly_active(dir);
             self.options.has_tweaks_backup = ini::has_tweaks_backup(dir);
             self.options.client_fix_installed = tweaks::is_client_fix_installed(dir);
+            self.options.client_fix_installed_version = if self.options.client_fix_installed {
+                tweaks::load_client_fix_state(&default_state_dir()).version
+            } else {
+                None
+            };
             self.options.ak_fix_cfg = tweaks::load_ak_fix_ini(dir);
         } else {
             self.options.logs_readonly_actual = false;
             self.options.has_tweaks_backup = false;
             self.options.client_fix_installed = false;
+            self.options.client_fix_installed_version = None;
+            self.options.client_fix_update_available = None;
             self.options.ak_fix_cfg = tweaks::AkFixConfig::default();
         }
     }
 
     fn poll_client_fix(&mut self) {
-        while let Ok(ClientFixMsg::InstallDone(res)) = self.cfix_rx.try_recv() {
+        while let Ok(msg) = self.cfix_rx.try_recv() {
             self.options.client_fix_busy = false;
-            match res {
-                Ok(tag) => {
-                    self.options.client_fix_is_err = false;
-                    self.options.client_fix_status = format!("Installed Client Fix {tag} (SHA-256 verified).");
-                    self.refresh_tweaks_state();
-                }
-                Err(e) => {
-                    self.options.client_fix_is_err = true;
-                    self.options.client_fix_status = e;
-                }
+            match msg {
+                ClientFixMsg::CheckDone { manual, res } => match res {
+                    Ok(chk) => {
+                        self.options.client_fix_installed_version = chk.installed_version.clone();
+                        if chk.up_to_date {
+                            self.options.client_fix_update_available = None;
+                            if manual {
+                                self.options.client_fix_is_err = false;
+                                self.options.client_fix_status = format!(
+                                    "Client Fix {} is up to date.",
+                                    chk.latest_tag
+                                );
+                            }
+                        } else {
+                            self.options.client_fix_update_available = Some(chk.latest_tag.clone());
+                            self.options.client_fix_is_err = false;
+                            self.options.client_fix_status = format!(
+                                "Client Fix update available: {}.",
+                                chk.latest_tag
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.options.client_fix_is_err = true;
+                            self.options.client_fix_status = e;
+                        }
+                    }
+                },
+                ClientFixMsg::InstallDone(res) => match res {
+                    Ok(tag) => {
+                        self.options.client_fix_is_err = false;
+                        self.options.client_fix_update_available = None;
+                        self.options.client_fix_status =
+                            format!("Installed Client Fix {tag} (SHA-256 verified).");
+                        self.refresh_tweaks_state();
+                    }
+                    Err(e) => {
+                        self.options.client_fix_is_err = true;
+                        self.options.client_fix_status = e;
+                    }
+                },
             }
         }
     }
@@ -1043,7 +1112,9 @@ impl AkosGuiApp {
         self.options.draft.clear();
         self.options.rename_target = None;
         if let Some(dir) = &self.game_dir {
-            let _ = ini::ensure_default_client_ini(dir);
+            if self.detected_client == Some(server::ClientKind::Akos) {
+                let _ = ini::ensure_default_client_ini(dir);
+            }
             self.options.dir_draft = dir.to_string_lossy().into_owned();
             if let Ok(cfg) = ini::read(&dir.join("client.ini")) {
                 self.options.cfg = cfg;
@@ -1190,7 +1261,7 @@ impl AkosGuiApp {
             .show(ctx, |ui| {
                 ui.label(
                     egui::RichText::new(
-                        "Select your Official Aura Kingdom Client folder (containing game.bin and pkg\\).",
+                        "Select an existing Aura Kingdom Global (AKOS) client folder (install the base client from the official site first).",
                     )
                     .color(Color32::from_rgb(0x33, 0x41, 0x55)),
                 );
@@ -1230,10 +1301,14 @@ impl AkosGuiApp {
                                 {
                                     self.dir_err = format!("Cannot save game_dir.txt: {e}");
                                 } else {
-                                    let _ = ini::ensure_default_client_ini(&path);
+                                    self.detected_client = server::detect_client(&path);
+                                    if self.detected_client == Some(server::ClientKind::Akos) {
+                                        let _ = ini::ensure_default_client_ini(&path);
+                                    }
                                     self.game_dir = Some(path);
                                     self.dir_err.clear();
                                     self.refresh_accounts();
+                                    self.refresh_tweaks_state();
                                     self.spawn_check(ctx.clone());
                                 }
                             }
@@ -1432,6 +1507,7 @@ impl eframe::App for AkosGuiApp {
             &self.active_theme,
             dir_str.as_deref(),
             self.game_dir_source,
+            self.detected_client,
             &self.current_locate,
             &self.profiles,
             &self.updater,
@@ -1641,11 +1717,15 @@ impl AkosGuiApp {
                     } else {
                         let _ = update::save_repair(&state, &[]);
                         let _ = std::fs::remove_dir_all(state.join("staging"));
-                        let _ = ini::ensure_default_client_ini(&path);
+                        self.detected_client = server::detect_client(&path);
+                        if self.detected_client == Some(server::ClientKind::Akos) {
+                            let _ = ini::ensure_default_client_ini(&path);
+                        }
                         self.game_dir = Some(path);
                         self.game_dir_source = "saved";
                         self.options.dir_err.clear();
                         if let Some((p, src)) = resolve_game_dir_with_source() {
+                            self.detected_client = server::detect_client(&p);
                             self.game_dir = Some(p);
                             self.game_dir_source = src;
                         }
@@ -1849,15 +1929,35 @@ impl AkosGuiApp {
             self.launcher_prefs.show_client_fix_section = show;
             let _ = prefs::save(&default_state_dir(), &self.launcher_prefs);
         }
+        if let Some(chk) = a.toggle_check_client_fix_on_launch {
+            self.launcher_prefs.check_client_fix_on_launch = chk;
+            let _ = prefs::save(&default_state_dir(), &self.launcher_prefs);
+        }
+        if a.check_client_fix_update && !self.options.client_fix_busy {
+            if let Some(dir) = self.game_dir.clone() {
+                self.options.client_fix_busy = true;
+                self.options.client_fix_is_err = false;
+                self.options.client_fix_status = "Checking for Client Fix updates…".to_string();
+                let tx = self.cfix_tx.clone();
+                let state = default_state_dir();
+                let ctx_clone = ctx.clone();
+                std::thread::spawn(move || {
+                    let res = tweaks::check_client_fix_update(&state, &dir);
+                    let _ = tx.send(ClientFixMsg::CheckDone { manual: true, res });
+                    ctx_clone.request_repaint();
+                });
+            }
+        }
         if a.install_client_fix && !self.options.client_fix_busy {
             if let Some(dir) = self.game_dir.clone() {
                 self.options.client_fix_busy = true;
                 self.options.client_fix_is_err = false;
                 self.options.client_fix_status = "Downloading & verifying Client Fix…".to_string();
                 let tx = self.cfix_tx.clone();
+                let state = default_state_dir();
                 let ctx_clone = ctx.clone();
                 std::thread::spawn(move || {
-                    let res = tweaks::install_client_fix(&dir);
+                    let res = tweaks::install_client_fix(&state, &dir);
                     let _ = tx.send(ClientFixMsg::InstallDone(res));
                     ctx_clone.request_repaint();
                 });
@@ -1865,9 +1965,10 @@ impl AkosGuiApp {
         }
         if a.uninstall_client_fix && !self.options.client_fix_busy {
             if let Some(dir) = &self.game_dir {
-                match tweaks::uninstall_client_fix(dir) {
+                match tweaks::uninstall_client_fix(&default_state_dir(), dir) {
                     Ok(()) => {
                         self.options.client_fix_is_err = false;
+                        self.options.client_fix_update_available = None;
                         self.options.client_fix_status = "Client Fix uninstalled.".to_string();
                         self.refresh_tweaks_state();
                     }

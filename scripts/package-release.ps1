@@ -27,7 +27,10 @@ try {
 
     $dist = Join-Path $root "dist"
     New-Item -ItemType Directory -Force $dist | Out-Null
-    $sums = @()
+    $sums = @(
+        "# gui=akos-launcher.exe"
+        "# cli=akos.exe"
+    )
     foreach ($name in @("akos-launcher.exe", "akos.exe")) {
         $src = Join-Path $root "target\release\$name"
         $dst = Join-Path $dist $name
